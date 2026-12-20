@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+:root {
+  --jekiy-primary: #245C43;
+  --jekiy-primary-hover: #1D4B36;
+  --jekiy-secondary: #5B8C68;
+  --jekiy-light-green: #E8F0E8;
+  --jekiy-cream: #F8F5EC;
+  --jekiy-white: #FFFFFF;
+  --jekiy-text: #26352C;
+  --jekiy-muted: #788278;
+  --jekiy-border: #DCE5DC;
+
+  --background: var(--jekiy-cream);
+  --foreground: var(--jekiy-text);
+  --card: var(--jekiy-white);
+  --card-foreground: var(--jekiy-text);
+  --primary: var(--jekiy-primary);
+  --primary-foreground: var(--jekiy-white);
+  --secondary: var(--jekiy-light-green);
+  --secondary-foreground: var(--jekiy-primary);
+  --muted: var(--jekiy-light-green);
+  --muted-foreground: var(--jekiy-muted);
+  --accent: var(--jekiy-secondary);
+  --accent-foreground: var(--jekiy-white);
+  --border: var(--jekiy-border);
+  --ring: var(--jekiy-primary);
+  --radius: 0.75rem;
+}
+
+@layer base {
+  html {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: var(--jekiy-text);
+    background-color: var(--jekiy-cream);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom Leaflet marker & popup refinements matching JEKIY palette */
+.jekiy-leaflet-container {
+  font-family: "Inter", sans-serif;
+  z-index: 1;
+}
+
+.jekiy-custom-marker {
+  background: transparent;
+  border: none;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 14px !important;
+  box-shadow: 0 12px 28px -6px rgba(36, 92, 67, 0.16), 0 4px 10px -4px rgba(38, 53, 44, 0.08) !important;
+  border: 1px solid #dce5dc;
+  padding: 0 !important;
+  overflow: hidden;
+}
+
+.leaflet-popup-content {
+  margin: 0 !important;
+  min-width: 230px;
+  max-width: 280px;
+}
+
+.leaflet-popup-tip {
+  background: #ffffff !important;
+  border: 1px solid #dce5dc;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

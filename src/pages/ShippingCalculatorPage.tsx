@@ -1,0 +1,1061 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  CheckCircle2,
+  Copy,
+  Crosshair,
+  Loader2,
+  MessageCircle,
+  Minus,
+  Plus,
+  Route as RouteIcon,
+  Save,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import { useAuth } from '@/src/hooks/useAuth';
+import { usePublicUmkm } from '@/src/hooks/usePublicUmkm';
+import {
+  buildAdminWhatsAppUrl,
+  calculateShippingBreakdown,
+  DEFAULT_SHIPPING_TARIFF,
+  formatDistanceKm,
+  type ShippingTariff,
+} from '@/src/lib/shipping';
+import { formatRupiah } from '@/src/lib/utils';
+import {
+  reverseGeocode,
+  searchPlacesInKotagajah,
+} from '@/src/services/geocodingService';
+import {
+  calculateOsmRoadRoute,
+  type RouteCalculationResult,
+} from '@/src/services/routingService';
+import {
+  createOrderDraftInSupabase,
+  fetchShippingSettings,
+} from '@/src/services/shippingService';
+import {
+  ShippingRouteMap,
+  type RouteMapStop,
+} from '@/src/components/shipping/ShippingRouteMap';
+import { Button } from '@/src/components/ui/button';
+import { Card } from '@/src/components/ui/card';
+import { Input } from '@/src/components/ui/input';
+
+interface SelectedCartLine {
+  umkmId: string;
+  menuId: string;
+  name: string;
+  price: number;
+  quantity: number;
+}
+
+export function ShippingCalculatorPage() {
+  const [searchParams] = useSearchParams();
+  const { user, profile } = useAuth();
+  const { items: publicUmkm, loading: loadingUmkm } = usePublicUmkm();
+
+  const [tariff, setTariff] = useState<ShippingTariff>(DEFAULT_SHIPPING_TARIFF);
+  const [tariffSource, setTariffSource] = useState<'supabase' | 'default'>('default');
+  const [ordersTableAvailable, setOrdersTableAvailable] = useState(false);
+
+  // Ordered UMKM pickup stops (by business.id)
+  const [selectedUmkmIds, setSelectedUmkmIds] = useState<string[]>([]);
+  const [pickToAddId, setPickToAddId] = useState('');
+
+  // Optional menu cart quantities + manual product subtotal fallback
+  const [cartLines, setCartLines] = useState<SelectedCartLine[]>([]);
+  const [manualSubtotal, setManualSubtotal] = useState('0');
+
+  // Buyer delivery details
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [deliveryLat, setDeliveryLat] = useState<number | null>(null);
+  const [deliveryLng, setDeliveryLng] = useState<number | null>(null);
+  const [notes, setNotes] = useState('');
+
+  // Map search & reverse geocoding states
+  const [addressQuery, setAddressQuery] = useState('');
+  const [searchingAddress, setSearchingAddress] = useState(false);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  const [locatingDevice, setLocatingDevice] = useState(false);
+  const [reverseLoading, setReverseLoading] = useState(false);
+  const reverseAbortRef = useRef<AbortController | null>(null);
+
+  // Routing calculation state
+  const [routeLoading, setRouteLoading] = useState(false);
+  const [routeResult, setRouteResult] = useState<RouteCalculationResult | null>(null);
+  const routeAbortRef = useRef<AbortController | null>(null);
+
+  // Save draft order state
+  const [savingOrder, setSavingOrder] = useState(false);
+  const [savedOrderCode, setSavedOrderCode] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const saveOrderLockRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const res = await fetchShippingSettings();
+      if (!active) return;
+      setTariff(res.tariff);
+      setTariffSource(res.source);
+      setOrdersTableAvailable(res.tableAvailable);
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (profile?.full_name && !customerName) {
+      setCustomerName(profile.full_name);
+    }
+    if (profile?.phone && !customerPhone) {
+      setCustomerPhone(profile.phone);
+    }
+  }, [profile, customerName, customerPhone]);
+
+  // Pre-select UMKM from ?umkm=<slug> query param
+  useEffect(() => {
+    if (publicUmkm.length === 0) return;
+    const slugParam = searchParams.get('umkm');
+    if (slugParam && selectedUmkmIds.length === 0) {
+      const found = publicUmkm.find((u) => u.business.slug === slugParam);
+      if (found) {
+        setSelectedUmkmIds([found.business.id]);
+      }
+    }
+    if (!pickToAddId) {
+      const available = publicUmkm.find((u) => !selectedUmkmIds.includes(u.business.id));
+      if (available) setPickToAddId(available.business.id);
+    }
+  }, [publicUmkm, searchParams, selectedUmkmIds, pickToAddId]);
+
+  useEffect(() => {
+    return () => {
+      reverseAbortRef.current?.abort();
+      routeAbortRef.current?.abort();
+    };
+  }, []);
+
+  const selectedStops = useMemo(() => {
+    return selectedUmkmIds
+      .map((id) => publicUmkm.find((u) => u.business.id === id))
+      .filter((entry): entry is (typeof publicUmkm)[number] => Boolean(entry));
+  }, [selectedUmkmIds, publicUmkm]);
+
+  const mapStops: RouteMapStop[] = useMemo(
+    () =>
+      selectedStops.map((entry, idx) => ({
+        id: entry.business.id,
+        label: entry.business.name,
+        address: entry.location.address,
+        latitude: entry.location.latitude,
+        longitude: entry.location.longitude,
+        orderNumber: idx + 1,
+      })),
+    [selectedStops]
+  );
+
+  // Compute product subtotal from selected menus (or manual fallback if cart empty)
+  const cartSubtotal = useMemo(
+    () => cartLines.reduce((sum, item) => sum + item.price * item.quantity, 0),
+    [cartLines]
+  );
+
+  const effectiveProductSubtotal = useMemo(() => {
+    if (cartLines.length > 0) return cartSubtotal;
+    const parsed = Number(manualSubtotal);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : 0;
+  }, [cartLines.length, cartSubtotal, manualSubtotal]);
+
+  // Automatic OSRM OpenStreetMap road routing whenever stops or buyer pin change
+  const runRoadRouting = useCallback(async () => {
+    routeAbortRef.current?.abort();
+    setSavedOrderCode(null);
+
+    if (selectedStops.length === 0) {
+      setRouteResult(null);
+      setRouteLoading(false);
+      return;
+    }
+
+    if (deliveryLat === null || deliveryLng === null) {
+      setRouteResult({
+        status: 'missing_coordinates',
+        message:
+          'Klik peta atau gunakan GPS untuk menentukan titik pengantaran pembeli agar ongkir dapat dihitung.',
+      });
+      setRouteLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    routeAbortRef.current = controller;
+    setRouteLoading(true);
+
+    try {
+      const result = await calculateOsmRoadRoute(
+        selectedStops.map((s) => ({
+          latitude: s.location.latitude,
+          longitude: s.location.longitude,
+          label: s.business.name,
+        })),
+        {
+          latitude: deliveryLat,
+          longitude: deliveryLng,
+          label: deliveryAddress.trim() || 'Alamat Pembeli',
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
+      setRouteResult(result);
+    } catch {
+      if (controller.signal.aborted) return;
+      setRouteResult({
+        status: 'failed',
+        message:
+          'Ongkir belum dapat dihitung karena layanan rute jalan terganggu. Silakan konfirmasi melalui Admin JEKIY.',
+      });
+    } finally {
+      if (!controller.signal.aborted) {
+        setRouteLoading(false);
+      }
+    }
+  }, [selectedStops, deliveryLat, deliveryLng, deliveryAddress]);
+
+  useEffect(() => {
+    void runRoadRouting();
+  }, [selectedStops, deliveryLat, deliveryLng]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const shippingResult = useMemo(() => {
+    if (!routeResult) {
+      return calculateShippingBreakdown({
+        routeDistanceKm: null,
+        totalUmkm: Math.max(1, selectedStops.length),
+        productSubtotal: effectiveProductSubtotal,
+        tariff,
+        unavailableReason: 'missing_coordinates',
+      });
+    }
+
+    if (routeResult.status !== 'calculated') {
+      return calculateShippingBreakdown({
+        routeDistanceKm: null,
+        totalUmkm: Math.max(1, selectedStops.length),
+        productSubtotal: effectiveProductSubtotal,
+        tariff,
+        unavailableReason:
+          routeResult.status === 'missing_coordinates'
+            ? 'missing_coordinates'
+            : 'routing_failed',
+      });
+    }
+
+    return calculateShippingBreakdown({
+      routeDistanceKm: routeResult.totalDistanceKm,
+      totalUmkm: selectedStops.length,
+      productSubtotal: effectiveProductSubtotal,
+      tariff,
+    });
+  }, [routeResult, selectedStops.length, effectiveProductSubtotal, tariff]);
+
+  const handlePickBuyerPoint = useCallback(async (lat: number, lng: number) => {
+    setDeliveryLat(lat);
+    setDeliveryLng(lng);
+    setAddressError(null);
+    setActionError(null);
+
+    reverseAbortRef.current?.abort();
+    const controller = new AbortController();
+    reverseAbortRef.current = controller;
+    setReverseLoading(true);
+
+    try {
+      const res = await reverseGeocode(lat, lng, controller.signal);
+      if (controller.signal.aborted) return;
+      setDeliveryAddress(res.address);
+    } catch {
+      if (controller.signal.aborted) return;
+      setAddressError(
+        'Alamat otomatis belum ditemukan. Koordinat tetap tersimpan—silakan ketik alamat secara manual.'
+      );
+    } finally {
+      if (!controller.signal.aborted) setReverseLoading(false);
+    }
+  }, []);
+
+  const handleSearchBuyerAddress = async () => {
+    setAddressError(null);
+    if (addressQuery.trim().length < 3) {
+      setAddressError('Masukkan minimal 3 karakter untuk mencari alamat.');
+      return;
+    }
+    setSearchingAddress(true);
+    try {
+      const results = await searchPlacesInKotagajah(addressQuery.trim());
+      if (results.length === 0) {
+        setAddressError('Alamat tidak ditemukan. Silakan klik titik langsung di peta.');
+        return;
+      }
+      const top = results[0];
+      setDeliveryLat(Number(top.latitude.toFixed(6)));
+      setDeliveryLng(Number(top.longitude.toFixed(6)));
+      setDeliveryAddress(top.subtitle || top.displayName);
+    } catch (err) {
+      setAddressError(err instanceof Error ? err.message : 'Gagal mencari alamat.');
+    } finally {
+      setSearchingAddress(false);
+    }
+  };
+
+  const handleUseDeviceGps = () => {
+    setAddressError(null);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setAddressError('Browser Anda tidak mendukung deteksi lokasi perangkat.');
+      return;
+    }
+    setLocatingDevice(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocatingDevice(false);
+        void handlePickBuyerPoint(
+          Number(pos.coords.latitude.toFixed(6)),
+          Number(pos.coords.longitude.toFixed(6))
+        );
+      },
+      () => {
+        setLocatingDevice(false);
+        setAddressError(
+          'Izin lokasi perangkat tidak tersedia. Silakan klik alamat Anda pada peta.'
+        );
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  const handleAddStop = () => {
+    if (!pickToAddId || selectedUmkmIds.includes(pickToAddId)) return;
+    const nextIds = [...selectedUmkmIds, pickToAddId];
+    setSelectedUmkmIds(nextIds);
+    const nextAvailable = publicUmkm.find((u) => !nextIds.includes(u.business.id));
+    setPickToAddId(nextAvailable?.business.id ?? '');
+  };
+
+  const handleRemoveStop = (umkmId: string) => {
+    setSelectedUmkmIds((prev) => prev.filter((id) => id !== umkmId));
+    setCartLines((prev) => prev.filter((line) => line.umkmId !== umkmId));
+  };
+
+  const handleMoveStop = (index: number, direction: -1 | 1) => {
+    setSelectedUmkmIds((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
+  };
+
+  const adjustMenuQuantity = (
+    umkmId: string,
+    menuId: string,
+    name: string,
+    price: number,
+    delta: number
+  ) => {
+    setCartLines((prev) => {
+      const idx = prev.findIndex((i) => i.umkmId === umkmId && i.menuId === menuId);
+      if (idx === -1) {
+        if (delta <= 0) return prev;
+        return [...prev, { umkmId, menuId, name, price, quantity: delta }];
+      }
+      const nextQty = prev[idx].quantity + delta;
+      if (nextQty <= 0) {
+        return prev.filter((_, i) => i !== idx);
+      }
+      const copy = [...prev];
+      copy[idx] = { ...copy[idx], quantity: nextQty };
+      return copy;
+    });
+  };
+
+  const itemsSummaryText = useMemo(() => {
+    if (cartLines.length === 0) return '';
+    return cartLines.map((l) => `${l.name} x${l.quantity}`).join(', ');
+  }, [cartLines]);
+
+  const whatsAppUrl = useMemo(
+    () =>
+      buildAdminWhatsAppUrl({
+        adminWhatsappNumber: tariff.adminWhatsappNumber,
+        orderCode: savedOrderCode,
+        customerName,
+        deliveryAddress,
+        stops: selectedStops.map((s) => ({
+          name: s.business.name,
+          address: s.location.address,
+        })),
+        itemsSummary: itemsSummaryText,
+        productSubtotal: effectiveProductSubtotal,
+        shippingResult,
+        notes,
+      }),
+    [
+      tariff.adminWhatsappNumber,
+      savedOrderCode,
+      customerName,
+      deliveryAddress,
+      selectedStops,
+      itemsSummaryText,
+      effectiveProductSubtotal,
+      shippingResult,
+      notes,
+    ]
+  );
+
+  const handleCopySummary = async () => {
+    setActionError(null);
+    const summaryLines = [
+      `JEKIY — Estimasi Pesanan & Ongkir${savedOrderCode ? ` (${savedOrderCode})` : ''}`,
+      `Nama: ${customerName || '-'}`,
+      `Alamat Pengantaran: ${deliveryAddress || '-'}`,
+      `UMKM (${selectedStops.length}): ${selectedStops.map((s, i) => `${i + 1}. ${s.business.name}`).join(' → ')}`,
+      `Total Produk: ${formatRupiah(effectiveProductSubtotal)}`,
+      shippingResult.ok
+        ? `Estimasi Jarak Rute: ${formatDistanceKm(shippingResult.breakdown.routeDistanceKm)} | Total Ongkir: ${formatRupiah(shippingResult.breakdown.totalShippingFee)} | Total Estimasi Bayar: ${formatRupiah(shippingResult.breakdown.totalEstimatedPayment)}`
+        : 'Status Ongkir: Belum dapat dihitung otomatis — mohon konfirmasi Admin.',
+    ].join('\n');
+
+    try {
+      await navigator.clipboard.writeText(summaryLines);
+      setActionFeedback('Ringkasan estimasi disalin ke clipboard.');
+    } catch {
+      setActionError('Gagal menyalin ringkasan. Silakan salin manual.');
+    }
+  };
+
+  const handleSaveOrderDraft = async () => {
+    if (saveOrderLockRef.current) return;
+    if (savedOrderCode) {
+      setActionFeedback(
+        `Draf pesanan ${savedOrderCode} sudah tersimpan. Tidak dibuat pesanan ganda.`
+      );
+      return;
+    }
+
+    setActionError(null);
+    setActionFeedback(null);
+
+    if (!user) {
+      setActionError('Silakan masuk terlebih dahulu untuk menyimpan draf pesanan ke akun Anda.');
+      return;
+    }
+    if (selectedStops.length === 0) {
+      setActionError('Pilih minimal satu Mitra UMKM JEKIY.');
+      return;
+    }
+    if (deliveryAddress.trim().length < 5) {
+      setActionError('Lengkapi alamat pengantaran (minimal 5 karakter).');
+      return;
+    }
+
+    saveOrderLockRef.current = true;
+    setSavingOrder(true);
+    try {
+      const created = await createOrderDraftInSupabase({
+        customerId: user.id,
+        customerName: customerName.trim() || user.email || 'Pelanggan JEKIY',
+        customerPhone,
+        deliveryAddress,
+        deliveryLatitude: deliveryLat,
+        deliveryLongitude: deliveryLng,
+        notes,
+        routingStatus:
+          routeResult?.status === 'calculated'
+            ? 'calculated'
+            : routeResult?.status === 'missing_coordinates'
+              ? 'missing_coordinates'
+              : 'failed',
+        routingProvider: routeResult?.status === 'calculated' ? routeResult.provider : null,
+        routeDistanceKm:
+          routeResult?.status === 'calculated' ? routeResult.totalDistanceKm : null,
+        routeDurationMinutes:
+          routeResult?.status === 'calculated' ? routeResult.totalDurationMinutes : null,
+        productSubtotal: effectiveProductSubtotal,
+        stops: selectedStops.map((s, idx) => ({
+          umkmId: s.business.id,
+          pickupOrder: idx + 1,
+          umkmNameSnapshot: s.business.name,
+          locationAddressSnapshot: s.location.address,
+          locationLatSnapshot: s.location.latitude,
+          locationLngSnapshot: s.location.longitude,
+        })),
+        items: cartLines.map((line) => ({
+          umkmId: line.umkmId,
+          menuId: line.menuId,
+          itemNameSnapshot: line.name,
+          unitPriceSnapshot: line.price,
+          quantity: line.quantity,
+        })),
+      });
+      setSavedOrderCode(created.order_code);
+      setActionFeedback(
+        `Draf pesanan ${created.order_code} tersimpan di database dan menunggu konfirmasi ongkir final oleh Admin JEKIY.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal menyimpan draf pesanan.');
+    } finally {
+      setSavingOrder(false);
+      saveOrderLockRef.current = false;
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:py-10">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Link
+          to="/jelajah"
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-[#245C43] hover:underline underline-offset-4"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          <span>Kembali ke Peta UMKM</span>
+        </Link>
+        {tariffSource === 'default' && (
+          <span className="text-[11px] font-medium text-[#8F5B00]">
+            Tarif default aktif (tabel pengaturan ongkir belum dimigrasi)
+          </span>
+        )}
+      </div>
+
+      <div className="mt-4">
+        <p className="text-xs font-semibold text-[#5B8C68]">Kalkulator Ongkir &amp; Rute Pengantaran</p>
+        <h1 className="mt-1 font-display text-2xl font-extrabold tracking-tight text-[#26352C] sm:text-3xl">
+          Hitung Ongkir Per Kilometer
+        </h1>
+        <p className="mt-1.5 max-w-2xl text-sm text-[#788278]">
+          Pilih satu atau beberapa Mitra UMKM JEKIY, tentukan titik alamat pengantaran pada peta, lalu lihat estimasi jarak rute jalan dan rincian ongkir otomatis.
+        </p>
+      </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          className="mt-5 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-red-800"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {actionFeedback && (
+        <div
+          role="status"
+          className="mt-5 flex items-start gap-2 rounded-xl border border-[#DCE5DC] bg-[#E8F0E8] p-3.5 text-xs text-[#245C43]"
+        >
+          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{actionFeedback}</span>
+        </div>
+      )}
+
+      <div className="mt-6 grid gap-6 lg:grid-cols-12 lg:items-start">
+        {/* Left column: stops, menus, route map, delivery address */}
+        <div className="space-y-6 lg:col-span-7">
+          {/* 1. UMKM Pickup Sequence */}
+          <Card className="p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold text-[#26352C]">
+                1. Pilih UMKM &amp; Urutan Penjemputan
+              </h2>
+              <span className="text-xs text-[#788278] tabular-nums">
+                {selectedStops.length} UMKM dipilih
+              </span>
+            </div>
+
+            {loadingUmkm ? (
+              <div className="h-12 animate-pulse rounded-xl bg-[#E8F0E8]" />
+            ) : (
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <select
+                  value={pickToAddId}
+                  onChange={(e) => setPickToAddId(e.target.value)}
+                  aria-label="Pilih Mitra UMKM JEKIY"
+                  className="h-10 flex-1 rounded-xl border border-[#DCE5DC] bg-white px-3 text-xs sm:text-sm text-[#26352C]"
+                >
+                  <option value="">-- Pilih Mitra UMKM JEKIY --</option>
+                  {publicUmkm
+                    .filter((u) => !selectedUmkmIds.includes(u.business.id))
+                    .map((u) => (
+                      <option key={u.business.id} value={u.business.id}>
+                        {u.business.name} — {u.location.label}
+                      </option>
+                    ))}
+                </select>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={handleAddStop}
+                  disabled={!pickToAddId}
+                  className="h-10"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>Tambah UMKM</span>
+                </Button>
+              </div>
+            )}
+
+            {selectedStops.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-[#DCE5DC] bg-[#F8F5EC]/60 p-4 text-xs text-[#788278]">
+                Belum ada UMKM dipilih. Tambahkan satu atau beberapa UMKM untuk menghitung jarak rute jalan driver.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {selectedStops.map((entry, idx) => (
+                  <div
+                    key={entry.business.id}
+                    className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/55 p-3.5 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5">
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#245C43] text-xs font-bold text-white tabular-nums">
+                          {idx + 1}
+                        </span>
+                        <div>
+                          <p className="text-sm font-bold text-[#26352C]">
+                            {entry.business.name}
+                          </p>
+                          <p className="text-[11px] text-[#788278]">
+                            {entry.location.address}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleMoveStop(idx, -1)}
+                          disabled={idx === 0}
+                          aria-label="Naikkan urutan penjemputan"
+                          className="rounded-lg p-1 text-[#788278] hover:bg-white disabled:opacity-35 cursor-pointer"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMoveStop(idx, 1)}
+                          disabled={idx === selectedStops.length - 1}
+                          aria-label="Turunkan urutan penjemputan"
+                          className="rounded-lg p-1 text-[#788278] hover:bg-white disabled:opacity-35 cursor-pointer"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveStop(entry.business.id)}
+                          aria-label={`Hapus ${entry.business.name}`}
+                          className="rounded-lg p-1 text-[#788278] hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {entry.business.menu.length > 0 && (
+                      <div className="border-t border-[#DCE5DC]/80 pt-2 space-y-1.5">
+                        {entry.business.menu.map((menu) => {
+                          const qty =
+                            cartLines.find(
+                              (l) => l.umkmId === entry.business.id && l.menuId === menu.id
+                            )?.quantity ?? 0;
+                          return (
+                            <div
+                              key={menu.id}
+                              className="flex items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-medium text-[#26352C]">{menu.name}</span>
+                                <span className="ml-2 text-[#245C43] font-semibold tabular-nums">
+                                  {formatRupiah(menu.price)}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    adjustMenuQuantity(
+                                      entry.business.id,
+                                      menu.id,
+                                      menu.name,
+                                      menu.price,
+                                      -1
+                                    )
+                                  }
+                                  disabled={qty === 0}
+                                  aria-label={`Kurangi ${menu.name}`}
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[#DCE5DC] bg-white disabled:opacity-35 cursor-pointer"
+                                >
+                                  <Minus className="h-3 w-3" />
+                                </button>
+                                <span className="w-5 text-center font-semibold tabular-nums">
+                                  {qty}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    adjustMenuQuantity(
+                                      entry.business.id,
+                                      menu.id,
+                                      menu.name,
+                                      menu.price,
+                                      1
+                                    )
+                                  }
+                                  aria-label={`Tambah ${menu.name}`}
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[#DCE5DC] bg-white cursor-pointer"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {cartLines.length === 0 && (
+              <div className="space-y-1 border-t border-[#DCE5DC] pt-3">
+                <label
+                  htmlFor="manual-subtotal"
+                  className="block text-[11px] font-semibold text-[#26352C]"
+                >
+                  Total Harga Produk (manual jika belum memilih menu di atas)
+                </label>
+                <Input
+                  id="manual-subtotal"
+                  type="number"
+                  min={0}
+                  step={500}
+                  value={manualSubtotal}
+                  onChange={(e) => setManualSubtotal(e.target.value)}
+                  className="h-10 tabular-nums"
+                />
+              </div>
+            )}
+          </Card>
+
+          {/* 2. Buyer Delivery Address & OSM Route Map */}
+          <Card className="p-5 sm:p-6 space-y-4">
+            <h2 className="font-display text-base font-bold text-[#26352C]">
+              2. Alamat Pengantaran &amp; Rute Jalan
+            </h2>
+
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#788278]" />
+                <Input
+                  type="search"
+                  value={addressQuery}
+                  onChange={(e) => setAddressQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSearchBuyerAddress();
+                    }
+                  }}
+                  placeholder="Cari jalan atau lokasi pengantaran..."
+                  className="h-10 pl-9 text-xs sm:text-sm"
+                />
+              </div>
+              <div className="flex gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleSearchBuyerAddress()}
+                  disabled={searchingAddress}
+                  className="h-10"
+                >
+                  {searchingAddress ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Cari'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleUseDeviceGps}
+                  disabled={locatingDevice}
+                  className="h-10"
+                >
+                  {locatingDevice ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Crosshair className="h-3.5 w-3.5 text-[#245C43]" />
+                  )}
+                  <span className="hidden sm:inline">GPS</span>
+                </Button>
+              </div>
+            </div>
+
+            {addressError && (
+              <p className="text-[11px] text-amber-800">{addressError}</p>
+            )}
+
+            <ShippingRouteMap
+              stops={mapStops}
+              buyerLat={deliveryLat}
+              buyerLng={deliveryLng}
+              routeGeometry={routeResult?.status === 'calculated' ? routeResult.geometryLatLng : []}
+              onPickBuyerLocation={(lat, lng) => void handlePickBuyerPoint(lat, lng)}
+            />
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label htmlFor="buyer-name" className="block text-[11px] font-semibold text-[#26352C]">
+                  Nama Penerima
+                </label>
+                <Input
+                  id="buyer-name"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Nama lengkap Anda"
+                  className="h-10"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="buyer-phone" className="block text-[11px] font-semibold text-[#26352C]">
+                  Nomor WhatsApp / Telepon
+                </label>
+                <Input
+                  id="buyer-phone"
+                  type="tel"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  placeholder="081234567890"
+                  className="h-10"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="buyer-address" className="block text-[11px] font-semibold text-[#26352C]">
+                  Alamat Lengkap Pengantaran
+                </label>
+                {reverseLoading && (
+                  <span className="text-[11px] text-[#5B8C68]">Mencari alamat...</span>
+                )}
+              </div>
+              <Input
+                id="buyer-address"
+                value={deliveryAddress}
+                onChange={(e) => setDeliveryAddress(e.target.value)}
+                placeholder="Klik peta atau ketik patokan rumah / jalan lengkap"
+                className="h-10"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="buyer-notes" className="block text-[11px] font-semibold text-[#26352C]">
+                Catatan Tambahan (Opsional)
+              </label>
+              <Input
+                id="buyer-notes"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Misal: rumah pagar hijau, sambal dipisah"
+                className="h-10"
+              />
+            </div>
+          </Card>
+        </div>
+
+        {/* Right column: Shipping & payment summary */}
+        <aside className="lg:col-span-5 lg:sticky lg:top-20 space-y-4">
+          <Card className="p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2 border-b border-[#DCE5DC] pb-3">
+              <div className="flex items-center gap-2">
+                <RouteIcon className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
+                <h2 className="font-display text-base font-bold text-[#26352C]">
+                  Rincian Estimasi Ongkir
+                </h2>
+              </div>
+              {routeLoading && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#245C43]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Menghitung...
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-1.5 text-xs">
+              <p className="text-[#788278]">Alamat Pengantaran</p>
+              <p className="font-medium text-[#26352C]">
+                {deliveryAddress.trim() || 'Belum ditentukan (klik peta untuk memilih)'}
+              </p>
+            </div>
+
+            {!shippingResult.ok ? (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-900"
+              >
+                <p className="font-semibold">Ongkir belum dapat dihitung otomatis</p>
+                <p className="mt-1">{shippingResult.message}</p>
+              </div>
+            ) : (
+              <>
+                <dl className="divide-y divide-[#DCE5DC]/70 text-xs">
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="text-[#788278]">Estimasi jarak rute</dt>
+                    <dd className="font-semibold text-[#26352C] tabular-nums">
+                      {formatDistanceKm(shippingResult.breakdown.routeDistanceKm)}
+                      {routeResult?.status === 'calculated'
+                        ? ` (~${Math.max(1, Math.round(routeResult.totalDurationMinutes))} mnt)`
+                        : ''}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="text-[#788278]">
+                      Ongkir dasar ({formatDistanceKm(tariff.baseDistanceKm)} pertama)
+                    </dt>
+                    <dd className="font-semibold text-[#26352C] tabular-nums">
+                      {formatRupiah(tariff.baseFee)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="text-[#788278]">
+                      Biaya tambahan jarak ({shippingResult.breakdown.additionalKmBilled} km)
+                    </dt>
+                    <dd className="font-semibold text-[#26352C] tabular-nums">
+                      {formatRupiah(
+                        shippingResult.breakdown.additionalKmBilled * tariff.extraFeePerKm
+                      )}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="text-[#788278]">
+                      Tambahan kunjungan UMKM ({Math.max(0, shippingResult.breakdown.totalUmkm - 1)}×)
+                    </dt>
+                    <dd className="font-semibold text-[#26352C] tabular-nums">
+                      {formatRupiah(shippingResult.breakdown.umkmExtraFee)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="font-semibold text-[#26352C]">Total ongkir</dt>
+                    <dd className="font-bold text-[#245C43] tabular-nums">
+                      {formatRupiah(shippingResult.breakdown.totalShippingFee)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between py-2.5">
+                    <dt className="text-[#788278]">Total produk</dt>
+                    <dd className="font-semibold text-[#26352C] tabular-nums">
+                      {formatRupiah(shippingResult.breakdown.productSubtotal)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between pt-3 text-sm">
+                    <dt className="font-bold text-[#26352C]">Total estimasi pembayaran</dt>
+                    <dd className="font-display text-lg font-extrabold text-[#245C43] tabular-nums">
+                      {formatRupiah(shippingResult.breakdown.totalEstimatedPayment)}
+                    </dd>
+                  </div>
+                </dl>
+
+                {routeResult?.status === 'calculated' && routeResult.legs.length > 1 && (
+                  <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC] p-3 space-y-1.5 text-[11px]">
+                    <p className="font-semibold text-[#26352C]">Rincian Segmen Rute:</p>
+                    {routeResult.legs.map((leg, i) => (
+                      <p key={i} className="text-[#788278] tabular-nums">
+                        {i + 1}. {leg.fromLabel} → {leg.toLabel}:{' '}
+                        <span className="font-semibold text-[#26352C]">
+                          {formatDistanceKm(leg.distanceKm)}
+                        </span>
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Primary WhatsApp Admin Order Action */}
+            <div className="space-y-2.5 border-t border-[#DCE5DC] pt-4">
+              {whatsAppUrl ? (
+                <Button asChild size="lg" className="w-full">
+                  <a href={whatsAppUrl} target="_blank" rel="noopener noreferrer">
+                    <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                    <span>Pesan via WhatsApp Admin JEKIY</span>
+                  </a>
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="lg"
+                  variant="outline"
+                  onClick={() => void handleCopySummary()}
+                  className="w-full"
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  <span>Salin Ringkasan untuk Admin JEKIY</span>
+                </Button>
+              )}
+
+              {!whatsAppUrl && (
+                <p className="text-[11px] text-[#788278]">
+                  Nomor WhatsApp Admin JEKIY belum dikonfigurasi pada menu Pengaturan Ongkir.
+                </p>
+              )}
+
+              {ordersTableAvailable && user && (
+                <div className="space-y-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void handleSaveOrderDraft()}
+                    disabled={savingOrder || selectedStops.length === 0 || Boolean(savedOrderCode)}
+                    className="w-full"
+                  >
+                    <Save className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {savingOrder
+                        ? 'Menyimpan Draf...'
+                        : savedOrderCode
+                          ? `Draf Tersimpan (${savedOrderCode})`
+                          : 'Simpan Draf Pesanan ke Akun'}
+                    </span>
+                  </Button>
+                  {savedOrderCode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSavedOrderCode(null);
+                        setActionFeedback(null);
+                      }}
+                      className="w-full text-center text-[11px] font-medium text-[#245C43] hover:underline cursor-pointer"
+                    >
+                      Buat draf pesanan baru lainnya
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <p className="rounded-lg bg-[#F8F5EC] px-3 py-2 text-[11px] leading-relaxed text-[#788278]">
+                Membuka WhatsApp <strong className="text-[#26352C]">bukan bukti pesanan telah tersimpan</strong>. Pesanan baru diproses setelah Admin JEKIY memeriksa dan mengonfirmasi ongkir final.
+              </p>
+            </div>
+          </Card>
+        </aside>
+      </div>
+    </div>
+  );
+}

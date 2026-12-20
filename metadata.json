@@ -1,0 +1,6 @@
+{
+  "name": "JEKIY — Jelajah UMKM Kotagajah",
+  "description": "Platform penemuan UMKM lokal dan layanan pesan-antar masa depan untuk wilayah Kecamatan Kotagajah, Kabupaten Lampung Tengah.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
