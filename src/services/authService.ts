@@ -119,10 +119,36 @@ function mapSupabaseAuthError(error: AuthError): JekiyAuthError {
     );
   }
 
+  if (
+    rawCode === 'pgrst125' ||
+    msg.includes('invalid path specified in request url')
+  ) {
+    return new JekiyAuthError(
+      'Alamat endpoint Supabase tidak valid (PGRST125). Periksa nilai VITE_SUPABASE_URL pada environment deployment — gunakan URL dasar proyek saja (https://<project-ref>.supabase.co) tanpa tambahan /rest/v1 atau /auth/v1.',
+      'unknown'
+    );
+  }
+
   return new JekiyAuthError(
     error.message || 'Terjadi kendala saat memproses autentikasi. Silakan coba beberapa saat lagi.',
     'unknown'
   );
+}
+
+export function getAuthEmailRedirectUrl(targetPath: string = '/masuk'): string | undefined {
+  if (typeof window === 'undefined' || !window.location?.origin) return undefined;
+  const origin = window.location.origin.trim();
+  if (!origin || origin === 'null') return undefined;
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'https:' && parsedOrigin.protocol !== 'http:') {
+      return undefined;
+    }
+    const safePath = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
+    return new URL(safePath, parsedOrigin.origin).toString();
+  } catch {
+    return undefined;
+  }
 }
 
 export async function signUpWithEmail(
@@ -161,8 +187,7 @@ export async function signUpWithEmail(
 
   const normalizedEmail = payload.email.trim().toLowerCase();
   const client = requireSupabaseClient();
-  const emailRedirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/masuk` : undefined;
+  const emailRedirectTo = getAuthEmailRedirectUrl('/masuk');
 
   activeSignUpPromise = (async (): Promise<RegisterResult> => {
     const { data, error } = await client.auth.signUp({
@@ -235,8 +260,7 @@ export async function resendConfirmationEmail(email: string): Promise<void> {
   }
 
   const client = requireSupabaseClient();
-  const emailRedirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/masuk` : undefined;
+  const emailRedirectTo = getAuthEmailRedirectUrl('/masuk');
 
   const { error } = await client.auth.resend({
     type: 'signup',
