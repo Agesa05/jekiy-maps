@@ -1,13 +1,18 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Bell,
   CheckCheck,
   CheckCircle2,
   Clock,
+  CreditCard,
   ExternalLink,
+  Eye,
+  FileText,
   History,
   Info,
+  Loader2,
   MapPin,
   MessageCircle,
   Package,
@@ -16,15 +21,30 @@ import {
   Store,
   Truck,
   UserCheck,
+  X,
 } from 'lucide-react';
+import {
+  DISPATCH_STATUS_LABELS,
+  DP_EVENT_LABELS,
+  DP_PAYMENT_METHOD_LABELS,
+  DP_STATUS_LABELS,
+  ISSUE_CATEGORY_LABELS,
+  PRODUCT_AVAILABILITY_LABELS,
+  calculateDpBreakdown,
+  getAuthoritativeProductSubtotal,
+} from '@/src/lib/dp';
 import {
   DRIVER_AVAILABILITY_LABELS,
   ORDER_ACTIVITY_LABELS,
   ORDER_STATUS_LABELS,
   ORDER_STATUS_SELECT_OPTIONS,
+  ORDER_TYPE_LABELS,
   WHATSAPP_STATUS_LABELS,
+  getStatusBadgeClass,
+  isExceptionOrder,
   isOrderConfirmedStatus,
 } from '@/src/lib/orderStatus';
+import { buildExternalNavigationUrl, buildOsmViewUrl } from '@/src/lib/serviceArea';
 import {
   buildCustomerConfirmationWhatsAppUrl,
   buildDriverAssignedWhatsAppUrl,
@@ -32,15 +52,31 @@ import {
   formatDistanceKm,
   validateIndonesianWhatsAppNumber,
 } from '@/src/lib/shipping';
+import { supabase } from '@/src/lib/supabase';
+import { cn } from '@/src/lib/utils';
+import {
+  getJastipAssetSignedUrl,
+  reviewJastipServiceAreaAsAdmin,
+} from '@/src/services/jastipService';
 import {
   assignDriverToOrderAsAdmin,
   confirmOrderShippingAsAdmin,
+  dispatchOrderToNearestDriver,
+  fetchAdminNotifications,
+  fetchOrderDpVerificationLogs,
+  getDpProofSignedUrl,
+  markAdminNotificationRead,
+  markAllAdminNotificationsRead,
   recordOrderActivityLog,
   recordOrderCommunicationLog,
+  resolveOrderIssueAsAdmin,
   updateDriverWaNotificationStatusAsAdmin,
   updateOrderAsAdmin,
   updateOrderWhatsAppStatusAsAdmin,
+  verifyOrderDpAsAdmin,
+  type AdminNotificationsQueryResult,
   type CommunicationLogsQueryResult,
+  type DpVerificationLogsQueryResult,
   type DriverAvailabilityQueryResult,
   type OrderActivityLogsQueryResult,
   type OrderAssignmentsQueryResult,
@@ -48,11 +84,14 @@ import {
 } from '@/src/services/shippingService';
 import type {
   DriverAvailabilityStatus,
+  JastipItemAvailabilityStatus,
   OrderActivityLogRow,
   OrderAssignmentRow,
   OrderCommunicationEventType,
   OrderCommunicationLogRow,
+  OrderDpVerificationLogRow,
   OrderLifecycleStatus,
+  OrderType,
   OrderWithDetails,
   PaymentStatus,
   ProfileRow,
@@ -101,6 +140,19 @@ const ROUTING_STATUS_LABELS: Record<RoutingStatus, string> = {
   failed: 'Routing Gagal',
   missing_coordinates: 'Koordinat Kurang',
   pending_admin_review: 'Tinjauan Admin',
+};
+
+const JASTIP_ITEM_AVAILABILITY_LABELS: Record<JastipItemAvailabilityStatus, string> = {
+  pending: 'Belum dicek',
+  available: 'Tersedia',
+  partial: 'Sebagian',
+  unavailable: 'Tidak tersedia',
+};
+
+const ADMIN_NOTIF_CATEGORY_LABELS: Record<string, string> = {
+  ...ISSUE_CATEGORY_LABELS,
+  out_of_area_jastip: 'Jastip Luar Area',
+  jastip_price_issue: 'Harga Jastip',
 };
 
 function formatRupiah(amount: number | null | undefined): string {
@@ -152,11 +204,15 @@ function OrderEditorCard({
   assignmentsTableAvailable,
   activityLogs,
   activityLogsTableAvailable,
+  dpLogs,
+  dpLogsTableAvailable,
   availabilityByDriverId,
   availabilityTableAvailable,
   drivers,
   profilesById,
   onUpdated,
+  onOpenDpPreview,
+  onOpenJastipPreview,
   onFeedback,
   onWarning,
   onError,
@@ -168,11 +224,19 @@ function OrderEditorCard({
   assignmentsTableAvailable: boolean;
   activityLogs: OrderActivityLogRow[];
   activityLogsTableAvailable: boolean;
+  dpLogs: OrderDpVerificationLogRow[];
+  dpLogsTableAvailable: boolean;
   availabilityByDriverId: Record<string, DriverAvailabilityStatus>;
   availabilityTableAvailable: boolean;
   drivers: ProfileRow[];
   profilesById: Map<string, ProfileRow>;
   onUpdated: () => Promise<void>;
+  onOpenDpPreview: (order: OrderWithDetails) => void;
+  onOpenJastipPreview: (
+    storagePath: string,
+    title: string,
+    mime: string | null | undefined
+  ) => void;
   onFeedback: (msg: string) => void;
   onWarning: (msg: string) => void;
   onError: (msg: string) => void;
@@ -192,6 +256,24 @@ function OrderEditorCard({
   );
   const [saving, setSaving] = useState(false);
   const [assigningDriver, setAssigningDriver] = useState(false);
+  const [redispatching, setRedispatching] = useState(false);
+  const [verifyingDp, setVerifyingDp] = useState(false);
+  const [dpRejectReason, setDpRejectReason] = useState('');
+  const [showDpRejectForm, setShowDpRejectForm] = useState(false);
+  const [reviewingArea, setReviewingArea] = useState(false);
+  const [areaReviewNote, setAreaReviewNote] = useState('');
+  const [showAreaRejectForm, setShowAreaRejectForm] = useState(false);
+  const [resolvingIssue, setResolvingIssue] = useState(false);
+  const [resolveTargetStatus, setResolveTargetStatus] = useState<
+    | 'waiting_driver'
+    | 'awaiting_area_approval'
+    | 'driver_assigned'
+    | 'checking_availability'
+    | 'awaiting_price_confirmation'
+    | 'awaiting_dp_payment'
+    | 'cancelled'
+  >('waiting_driver');
+  const [resolveNote, setResolveNote] = useState('');
   const [waBusy, setWaBusy] = useState(false);
   const [driverWaBusy, setDriverWaBusy] = useState(false);
   const [lastWaUrl, setLastWaUrl] = useState<string | null>(null);
@@ -203,8 +285,142 @@ function OrderEditorCard({
   // Synchronous mutex to prevent duplicate requests from rapid double-clicks
   const actionLockRef = useRef(false);
 
+  const orderType: OrderType = order.order_type ?? 'regular';
+  const isJastip = orderType === 'custom_jastip';
   const isOrderConfirmed = isOrderConfirmedStatus(order);
   const isOrderFinished = order.status === 'completed' || order.status === 'cancelled';
+
+  const authoritativeSubtotal = getAuthoritativeProductSubtotal(order);
+  const hasConfirmedActualPrice = isJastip
+    ? order.actual_product_subtotal !== null && order.actual_product_subtotal !== undefined
+    : true;
+  const jastipFeeValue =
+    order.jastip_fee_configured &&
+    order.jastip_service_fee !== null &&
+    order.jastip_service_fee !== undefined
+      ? Number(order.jastip_service_fee)
+      : null;
+  const dpCalc = calculateDpBreakdown(authoritativeSubtotal, order.total_shipping_fee);
+  const dpRequired = order.dp_required ?? dpCalc.dpRequired;
+  const dpAmount = order.dp_amount ?? dpCalc.dpAmount;
+  const remainingProduct = order.remaining_product_amount ?? dpCalc.remainingProductAmount;
+  const finalPaymentDue =
+    order.final_payment_due ??
+    (dpCalc.finalPaymentDue !== null
+      ? dpCalc.finalPaymentDue + (isJastip && jastipFeeValue !== null ? jastipFeeValue : 0)
+      : null);
+  const dpStatus = order.dp_status ?? (dpRequired ? 'waiting_availability' : 'not_required');
+  const availabilityStatus = order.products_availability_status ?? 'unchecked';
+  const jastipItems = order.custom_jastip_items ?? [];
+  const pickupNavUrl = isJastip
+    ? buildExternalNavigationUrl(order.pickup_latitude, order.pickup_longitude)
+    : null;
+  const pickupOsmUrl = isJastip
+    ? buildOsmViewUrl(order.pickup_latitude, order.pickup_longitude)
+    : null;
+
+  const handleReviewServiceArea = async (decision: 'approve' | 'reject') => {
+    if (actionLockRef.current) return;
+    if (decision === 'reject' && !areaReviewNote.trim()) {
+      onError('Isi alasan penolakan permintaan luar area terlebih dahulu.');
+      return;
+    }
+    actionLockRef.current = true;
+    setReviewingArea(true);
+    try {
+      await reviewJastipServiceAreaAsAdmin(order.id, decision, areaReviewNote);
+      setShowAreaRejectForm(false);
+      setAreaReviewNote('');
+      onFeedback(
+        decision === 'approve'
+          ? `Area Jastip ${order.order_code} disetujui! Sistem otomatis mencari driver terdekat.`
+          : `Permintaan Jastip ${order.order_code} ditolak dan dibatalkan.`
+      );
+      await onUpdated();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Gagal meninjau area layanan.');
+    } finally {
+      setReviewingArea(false);
+      actionLockRef.current = false;
+    }
+  };
+
+  const handleAutoRedispatch = async () => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
+    setRedispatching(true);
+    try {
+      const res = await dispatchOrderToNearestDriver(order.id);
+      if (!res.migration011Available) {
+        onWarning(
+          'Pencarian driver otomatis belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+        );
+      } else {
+        onFeedback(
+          `Pencarian driver otomatis dijalankan untuk ${order.order_code}. Status saat ini: ${ORDER_STATUS_LABELS[res.order.status]}.`
+        );
+      }
+      await onUpdated();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Gagal mencari driver otomatis.');
+    } finally {
+      setRedispatching(false);
+      actionLockRef.current = false;
+    }
+  };
+
+  const handleVerifyDp = async (decision: 'verify' | 'reject') => {
+    if (actionLockRef.current) return;
+    if (decision === 'reject' && !dpRejectReason.trim()) {
+      onError('Isi alasan penolakan bukti DP terlebih dahulu.');
+      return;
+    }
+    actionLockRef.current = true;
+    setVerifyingDp(true);
+    try {
+      await verifyOrderDpAsAdmin(
+        order.id,
+        decision,
+        decision === 'reject' ? dpRejectReason : 'DP 70% terverifikasi oleh Admin.'
+      );
+      setShowDpRejectForm(false);
+      setDpRejectReason('');
+      onFeedback(
+        decision === 'verify'
+          ? `DP 70% pesanan ${order.order_code} telah diverifikasi! Driver kini dapat membeli produk.`
+          : `Bukti DP pesanan ${order.order_code} ditolak. Pembeli akan diminta mengunggah ulang.`
+      );
+      await onUpdated();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Gagal memverifikasi DP.');
+    } finally {
+      setVerifyingDp(false);
+      actionLockRef.current = false;
+    }
+  };
+
+  const handleResolveIssue = async () => {
+    if (actionLockRef.current) return;
+    if (!resolveNote.trim()) {
+      onError('Isi catatan penyelesaian kendala terlebih dahulu.');
+      return;
+    }
+    actionLockRef.current = true;
+    setResolvingIssue(true);
+    try {
+      await resolveOrderIssueAsAdmin(order.id, resolveTargetStatus, resolveNote);
+      setResolveNote('');
+      onFeedback(
+        `Kendala pesanan ${order.order_code} diselesaikan. Status baru: ${ORDER_STATUS_LABELS[resolveTargetStatus]}.`
+      );
+      await onUpdated();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Gagal menyelesaikan kendala.');
+    } finally {
+      setResolvingIssue(false);
+      actionLockRef.current = false;
+    }
+  };
 
   const phoneValidation = useMemo(
     () => validateIndonesianWhatsAppNumber(order.customer_phone),
@@ -714,26 +930,60 @@ function OrderEditorCard({
             <span className="font-mono font-bold text-[#245C43]">
               {order.order_code}
             </span>
-            <span aria-hidden="true">·</span>
             <span
-              className={
-                isOrderConfirmed
-                  ? 'font-semibold text-[#245C43]'
-                  : 'font-semibold text-[#8F5B00]'
-              }
+              className={cn(
+                'rounded-md px-2 py-0.5 text-[11px] font-bold',
+                isJastip
+                  ? 'bg-[#245C43] text-white'
+                  : 'bg-[#E8F0E8] text-[#245C43]'
+              )}
+            >
+              {ORDER_TYPE_LABELS[orderType]}
+            </span>
+            <span
+              className={cn(
+                'rounded-md px-2 py-0.5 text-[11px] font-bold',
+                getStatusBadgeClass(order.status)
+              )}
             >
               {ORDER_STATUS_LABELS[order.status]}
             </span>
-            <span aria-hidden="true">·</span>
-            <span
-              className={
-                order.shipping_confirmed
-                  ? 'font-semibold text-[#245C43]'
-                  : 'font-semibold text-[#8F5B00]'
-              }
-            >
-              {order.shipping_confirmed ? 'Ongkir Final Terkonfirmasi' : 'Belum Dikonfirmasi'}
-            </span>
+            {isJastip && order.service_area_status === 'inside' && (
+              <span className="rounded-md bg-[#E8F0E8] px-2 py-0.5 text-[11px] font-semibold text-[#245C43]">
+                Dalam Area{order.service_area_name_snapshot ? `: ${order.service_area_name_snapshot}` : ''}
+              </span>
+            )}
+            {isJastip && order.service_area_status === 'outside' && (
+              <span
+                className={cn(
+                  'rounded-md px-2 py-0.5 text-[11px] font-semibold',
+                  order.service_area_review_status === 'approved'
+                    ? 'bg-[#E8F0E8] text-[#245C43]'
+                    : order.service_area_review_status === 'rejected'
+                      ? 'bg-red-50 text-red-700'
+                      : 'bg-amber-100 text-amber-900'
+                )}
+              >
+                {order.service_area_review_status === 'approved'
+                  ? 'Luar Area (Disetujui)'
+                  : order.service_area_review_status === 'rejected'
+                    ? 'Luar Area (Ditolak)'
+                    : 'Luar Area — Perlu Tinjauan'}
+              </span>
+            )}
+            {dpRequired && (
+              <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                {DP_STATUS_LABELS[dpStatus]}
+              </span>
+            )}
+            {order.dispatch_status && (
+              <span className="text-[11px] font-medium text-[#5B8C68]">
+                · {DISPATCH_STATUS_LABELS[order.dispatch_status]}
+                {(order.dispatch_attempt_count ?? 0) > 0
+                  ? ` (${order.dispatch_attempt_count}×)`
+                  : ''}
+              </span>
+            )}
           </div>
           <h3 className="mt-1 font-display text-base font-bold text-[#26352C]">
             {order.customer_name}
@@ -777,6 +1027,349 @@ function OrderEditorCard({
         </div>
       </div>
 
+      {/* Out-of-Area Jastip Service Area Review Controls */}
+      {isJastip && order.status === 'awaiting_area_approval' && (
+        <div className="mt-4 rounded-xl border-2 border-amber-300 bg-amber-50/70 p-4 text-xs space-y-3">
+          <div className="flex items-start gap-2 text-amber-900">
+            <MapPin className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div>
+              <p className="font-bold">
+                Tinjau Area Layanan — Lokasi Belanja di Luar Wilayah Aktif
+              </p>
+              <p className="mt-0.5">
+                {order.pickup_place_name || 'Lokasi Pilihan Peta'} — {order.pickup_address || 'Alamat belum tercatat'}
+              </p>
+              <p className="mt-0.5 text-[11px]">
+                Setujui untuk langsung menjalankan pencarian driver terdekat otomatis, atau tolak dengan alasan jelas.
+              </p>
+            </div>
+          </div>
+
+          <Input
+            value={areaReviewNote}
+            onChange={(e) => setAreaReviewNote(e.target.value)}
+            placeholder="Catatan tinjauan Admin (wajib jika menolak)..."
+            className="h-9 bg-white text-xs"
+          />
+
+          {showAreaRejectForm ? (
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={reviewingArea || !areaReviewNote.trim()}
+                onClick={() => void handleReviewServiceArea('reject')}
+                className="border-red-300 bg-red-600 text-white hover:bg-red-700 hover:text-white"
+              >
+                {reviewingArea ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>Konfirmasi Tolak Permintaan</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setShowAreaRejectForm(false)}
+              >
+                Batal
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                disabled={reviewingArea}
+                onClick={() => void handleReviewServiceArea('approve')}
+              >
+                {reviewingArea ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>Setujui &amp; Cari Driver</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={reviewingArea}
+                onClick={() => setShowAreaRejectForm(true)}
+                className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800"
+              >
+                Tolak Area
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Issue alert & Admin resolution controls */}
+      {order.status === 'issue_reported' && (
+        <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4 text-xs space-y-3">
+          <div className="flex items-start gap-2 text-red-900">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div>
+              <p className="font-bold">
+                Kendala Dilaporkan:{' '}
+                {order.issue_category
+                  ? ISSUE_CATEGORY_LABELS[order.issue_category]
+                  : 'Kendala operasional'}
+              </p>
+              {order.issue_description && <p className="mt-0.5">{order.issue_description}</p>}
+            </div>
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-3">
+            <select
+              value={resolveTargetStatus}
+              onChange={(e) =>
+                setResolveTargetStatus(
+                  e.target.value as
+                    | 'waiting_driver'
+                    | 'awaiting_area_approval'
+                    | 'driver_assigned'
+                    | 'checking_availability'
+                    | 'awaiting_price_confirmation'
+                    | 'awaiting_dp_payment'
+                    | 'cancelled'
+                )
+              }
+              className="h-9 rounded-lg border border-red-200 bg-white px-2.5 text-xs text-[#26352C]"
+            >
+              <option value="waiting_driver">Cari Driver Ulang</option>
+              <option value="awaiting_area_approval">Tinjau Ulang Area Layanan</option>
+              <option value="driver_assigned">Lanjutkan dengan Driver</option>
+              <option value="checking_availability">Cek Ulang Ketersediaan</option>
+              <option value="awaiting_price_confirmation">Minta Ulang Persetujuan Harga</option>
+              <option value="awaiting_dp_payment">Minta Ulang Pembayaran DP</option>
+              <option value="cancelled">Batalkan Pesanan</option>
+            </select>
+            <Input
+              value={resolveNote}
+              onChange={(e) => setResolveNote(e.target.value)}
+              placeholder="Catatan solusi / tindak lanjut Admin (wajib)..."
+              className="h-9 bg-white text-xs sm:col-span-2"
+            />
+          </div>
+
+          <Button
+            type="button"
+            size="sm"
+            disabled={resolvingIssue || !resolveNote.trim()}
+            onClick={() => void handleResolveIssue()}
+          >
+            {resolvingIssue ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>Selesaikan Kendala</span>
+          </Button>
+        </div>
+      )}
+
+      {/* DP 70% Verification Box */}
+      <div className="mt-4 rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/75 p-4 text-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="flex items-center gap-1.5 font-bold text-[#26352C]">
+            <CreditCard className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
+            <span>
+              {dpRequired ? 'Verifikasi DP 70% (Barang/Produk Saja)' : 'Pembayaran Tanpa DP'}
+            </span>
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {order.purchase_receipt_storage_path && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  onOpenJastipPreview(
+                    order.purchase_receipt_storage_path!,
+                    `Bukti Belanja ${order.order_code}`,
+                    order.purchase_receipt_mime_type
+                  )
+                }
+              >
+                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Lihat Bukti Belanja</span>
+              </Button>
+            )}
+            <span className="font-semibold text-[#245C43]">
+              Cek Produk: {PRODUCT_AVAILABILITY_LABELS[availabilityStatus]}
+            </span>
+          </div>
+        </div>
+
+        <div
+          className={cn(
+            'grid gap-2 tabular-nums',
+            isJastip ? 'sm:grid-cols-5' : 'sm:grid-cols-4'
+          )}
+        >
+          <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+            <p className="text-[10px] text-[#788278]">
+              {isJastip ? 'Harga Barang Aktual' : 'Subtotal Produk'}
+            </p>
+            <p className="font-bold text-[#26352C]">
+              {isJastip && !hasConfirmedActualPrice
+                ? 'Menunggu cek'
+                : formatRupiah(authoritativeSubtotal)}
+            </p>
+          </div>
+          {isJastip && (
+            <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+              <p className="text-[10px] text-[#788278]">Biaya Jastip</p>
+              <p className="font-bold text-[#26352C]">
+                {jastipFeeValue !== null
+                  ? formatRupiah(jastipFeeValue)
+                  : 'Belum diatur'}
+              </p>
+            </div>
+          )}
+          <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+            <p className="text-[10px] text-[#788278]">DP 70%</p>
+            <p className="font-bold text-[#245C43]">
+              {dpRequired ? formatRupiah(dpAmount) : 'Tidak wajib'}
+            </p>
+          </div>
+          <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+            <p className="text-[10px] text-[#788278]">Sisa Barang (30%)</p>
+            <p className="font-bold text-[#26352C]">{formatRupiah(remainingProduct)}</p>
+          </div>
+          <div className="rounded-lg border border-[#5B8C68]/40 bg-[#E8F0E8]/60 p-2.5">
+            <p className="text-[10px] text-[#245C43]">Pembayaran Akhir</p>
+            <p className="font-extrabold text-[#245C43]">
+              {isJastip && !hasConfirmedActualPrice
+                ? 'Menunggu cek'
+                : formatRupiah(finalPaymentDue)}
+            </p>
+          </div>
+        </div>
+
+        {dpRequired && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] text-[#788278] space-y-0.5">
+              <p>
+                Status DP:{' '}
+                <strong className="text-[#26352C]">{DP_STATUS_LABELS[dpStatus]}</strong>
+                {order.dp_payment_method
+                  ? ` · ${DP_PAYMENT_METHOD_LABELS[order.dp_payment_method]}`
+                  : ''}
+              </p>
+              {order.dp_buyer_note && <p>Catatan pembeli: {order.dp_buyer_note}</p>}
+              {order.dp_verified_at && (
+                <p className="text-[#245C43]">
+                  Diverifikasi {new Date(order.dp_verified_at).toLocaleString('id-ID')} oleh{' '}
+                  {resolveProfileLabel(order.dp_verified_by, profilesById)}
+                </p>
+              )}
+              {order.dp_rejection_reason && (
+                <p className="text-red-700">Alasan tolak: {order.dp_rejection_reason}</p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {order.dp_proof_storage_path && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onOpenDpPreview(order)}
+                >
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Lihat Bukti DP</span>
+                </Button>
+              )}
+
+              {dpStatus === 'pending_verification' && (
+                <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={verifyingDp}
+                    onClick={() => void handleVerifyDp('verify')}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Setujui DP (Terverifikasi)</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={verifyingDp}
+                    onClick={() => setShowDpRejectForm((prev) => !prev)}
+                    className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800"
+                  >
+                    Tolak DP
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showDpRejectForm && dpStatus === 'pending_verification' && (
+          <div className="rounded-lg border border-red-200 bg-red-50/70 p-3 space-y-2">
+            <Input
+              value={dpRejectReason}
+              onChange={(e) => setDpRejectReason(e.target.value)}
+              placeholder="Alasan penolakan DP (wajib, misal: nominal kurang / foto buram)..."
+              className="h-9 bg-white text-xs"
+            />
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={verifyingDp || !dpRejectReason.trim()}
+                onClick={() => void handleVerifyDp('reject')}
+                className="border-red-300 bg-red-600 text-white hover:bg-red-700 hover:text-white"
+              >
+                Konfirmasi Tolak DP
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setShowDpRejectForm(false);
+                  setDpRejectReason('');
+                }}
+              >
+                Batal
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {dpLogsTableAvailable && dpLogs.length > 0 && (
+          <div className="border-t border-[#DCE5DC] pt-2">
+            <p className="text-[11px] font-semibold text-[#26352C]">Riwayat Verifikasi DP</p>
+            <ul className="mt-1 max-h-32 space-y-1 overflow-y-auto pr-1 text-[11px] text-[#788278]">
+              {dpLogs.map((log) => (
+                <li key={log.id} className="flex flex-wrap justify-between gap-2">
+                  <span>
+                    <strong className="text-[#26352C]">
+                      {DP_EVENT_LABELS[log.event_type]}
+                    </strong>
+                    {log.notes ? ` — ${log.notes}` : ''}
+                  </span>
+                  <span className="text-[10px] tabular-nums">
+                    {new Date(log.created_at).toLocaleString('id-ID')}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
       {/* Warning banner when phone invalid or migration 007 missing */}
       {(localWaWarning || waColumnMissing) && (
         <div
@@ -802,59 +1395,170 @@ function OrderEditorCard({
       {/* Pickup Stops, Items & Calculation Breakdown */}
       <div className="mt-4 grid gap-5 lg:grid-cols-12">
         <div className="space-y-3 lg:col-span-6">
-          <div>
-            <p className="flex items-center gap-1.5 text-xs font-semibold text-[#26352C]">
-              <Store className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-              <span>Urutan Penjemputan ({order.total_umkm} UMKM)</span>
-            </p>
-            <ol className="mt-2 space-y-2">
-              {order.order_stops.map((stop) => (
-                <li
-                  key={stop.id}
-                  className="flex items-start gap-2.5 rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/60 p-2.5 text-xs"
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#245C43] text-[11px] font-bold text-white tabular-nums">
-                    {stop.pickup_order}
-                  </span>
-                  <div className="min-w-0">
-                    <p className="font-semibold text-[#26352C]">
-                      {stop.umkm_name_snapshot}
-                    </p>
-                    <p className="text-[#788278]">{stop.location_address_snapshot}</p>
-                    <p className="mt-0.5 text-[11px] text-[#5B8C68]">
-                      {stop.picked_up ? 'Sudah dijemput driver' : 'Belum dijemput'}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ol>
-          </div>
+          {isJastip ? (
+            <>
+              <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/60 p-3 text-xs space-y-1.5">
+                <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
+                  <MapPin className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
+                  <span>Titik Pembelian Jastip Custom</span>
+                </p>
+                <p className="font-bold text-[#26352C]">
+                  {order.pickup_place_name || 'Lokasi Pilihan di Peta'}
+                </p>
+                {order.pickup_address && (
+                  <p className="text-[#788278]">{order.pickup_address}</p>
+                )}
+                {order.pickup_location_notes && (
+                  <p className="text-[11px] text-[#5B8C68]">
+                    Patokan: {order.pickup_location_notes}
+                  </p>
+                )}
+                {order.pickup_latitude != null && order.pickup_longitude != null && (
+                  <p className="font-mono text-[10px] text-[#788278] tabular-nums">
+                    {Number(order.pickup_latitude).toFixed(6)},{' '}
+                    {Number(order.pickup_longitude).toFixed(6)}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-3 pt-0.5 text-[11px]">
+                  {pickupNavUrl && (
+                    <a
+                      href={pickupNavUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#245C43] hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      <span>Google Maps</span>
+                    </a>
+                  )}
+                  {pickupOsmUrl && (
+                    <a
+                      href={pickupOsmUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#5B8C68] hover:underline"
+                    >
+                      <MapPin className="h-3 w-3" aria-hidden="true" />
+                      <span>OpenStreetMap</span>
+                    </a>
+                  )}
+                </div>
+              </div>
 
-          <div className="rounded-xl border border-[#DCE5DC] bg-white p-3 text-xs">
-            <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
-              <Package className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-              <span>Daftar Produk ({order.order_items.length} item)</span>
-            </p>
-            {order.order_items.length === 0 ? (
-              <p className="mt-1.5 text-[#788278]">
-                Tidak ada rincian item menu — total produk mengikuti nilai subtotal tersimpan.
-              </p>
-            ) : (
-              <ul className="mt-2 divide-y divide-[#DCE5DC]/70 tabular-nums">
-                {order.order_items.map((item) => (
-                  <li key={item.id} className="flex items-center justify-between gap-2 py-1.5">
-                    <span className="text-[#26352C]">
-                      {item.item_name_snapshot}{' '}
-                      <span className="text-[#788278]">×{item.quantity}</span>
-                    </span>
-                    <span className="font-medium text-[#26352C]">
-                      {formatRupiah(item.line_total)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+              <div className="rounded-xl border border-[#DCE5DC] bg-white p-3 text-xs space-y-2">
+                <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
+                  <Package className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
+                  <span>Barang Titipan ({jastipItems.length} item)</span>
+                </p>
+                {jastipItems.length === 0 ? (
+                  <p className="text-[#788278]">Tidak ada barang tercatat.</p>
+                ) : (
+                  <ul className="divide-y divide-[#DCE5DC]/70 tabular-nums">
+                    {jastipItems.map((item) => (
+                      <li key={item.id} className="py-2 space-y-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-semibold text-[#26352C]">
+                            {item.item_order}. {item.item_name}{' '}
+                            <span className="font-normal text-[#788278]">
+                              (minta ×{item.quantity})
+                            </span>
+                          </span>
+                          <span className="font-bold text-[#26352C] shrink-0">
+                            {item.availability_status === 'pending'
+                              ? '—'
+                              : item.availability_status === 'unavailable'
+                                ? 'Rp0'
+                                : formatRupiah(item.actual_line_total)}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#788278]">
+                          <span>
+                            {JASTIP_ITEM_AVAILABILITY_LABELS[item.availability_status]}
+                            {item.availability_status !== 'pending' &&
+                            item.availability_status !== 'unavailable'
+                              ? ` · ×${item.found_quantity} @ ${formatRupiah(item.actual_unit_price)}`
+                              : ''}
+                          </span>
+                          {item.reference_photo_path && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenJastipPreview(
+                                  item.reference_photo_path!,
+                                  `Foto Referensi — ${item.item_name}`,
+                                  item.reference_photo_mime
+                                )
+                              }
+                              className="inline-flex items-center gap-1 font-semibold text-[#245C43] hover:underline cursor-pointer"
+                            >
+                              <Eye className="h-3 w-3" aria-hidden="true" />
+                              <span>Foto Referensi</span>
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-[#26352C]">
+                  <Store className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
+                  <span>Urutan Penjemputan ({order.total_umkm} UMKM)</span>
+                </p>
+                <ol className="mt-2 space-y-2">
+                  {order.order_stops.map((stop) => (
+                    <li
+                      key={stop.id}
+                      className="flex items-start gap-2.5 rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/60 p-2.5 text-xs"
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#245C43] text-[11px] font-bold text-white tabular-nums">
+                        {stop.pickup_order}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[#26352C]">
+                          {stop.umkm_name_snapshot}
+                        </p>
+                        <p className="text-[#788278]">{stop.location_address_snapshot}</p>
+                        <p className="mt-0.5 text-[11px] text-[#5B8C68]">
+                          {stop.picked_up ? 'Sudah dijemput driver' : 'Belum dijemput'}
+                        </p>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+
+              <div className="rounded-xl border border-[#DCE5DC] bg-white p-3 text-xs">
+                <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
+                  <Package className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
+                  <span>Daftar Produk ({order.order_items.length} item)</span>
+                </p>
+                {order.order_items.length === 0 ? (
+                  <p className="mt-1.5 text-[#788278]">
+                    Tidak ada rincian item menu — total produk mengikuti nilai subtotal tersimpan.
+                  </p>
+                ) : (
+                  <ul className="mt-2 divide-y divide-[#DCE5DC]/70 tabular-nums">
+                    {order.order_items.map((item) => (
+                      <li key={item.id} className="flex items-center justify-between gap-2 py-1.5">
+                        <span className="text-[#26352C]">
+                          {item.item_name_snapshot}{' '}
+                          <span className="text-[#788278]">×{item.quantity}</span>
+                        </span>
+                        <span className="font-medium text-[#26352C]">
+                          {formatRupiah(item.line_total)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </>
+          )}
 
           <div className="rounded-xl border border-[#DCE5DC] bg-white p-3 text-xs text-[#788278]">
             <p className="font-semibold text-[#26352C]">Snapshot Tarif Saat Pesanan Dibuat</p>
@@ -903,12 +1607,32 @@ function OrderEditorCard({
                 <dd className="font-semibold">{formatRupiah(order.driver_share)}</dd>
               </div>
               <div className="flex justify-between gap-3 border-t border-[#DCE5DC] pt-1.5">
-                <dt className="text-[#788278]">Total Produk</dt>
-                <dd>{formatRupiah(order.product_subtotal)}</dd>
+                <dt className="text-[#788278]">
+                  {isJastip ? 'Harga Barang Aktual' : 'Total Produk'}
+                </dt>
+                <dd>
+                  {isJastip && !hasConfirmedActualPrice
+                    ? 'Menunggu cek driver'
+                    : formatRupiah(authoritativeSubtotal)}
+                </dd>
               </div>
+              {isJastip && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-[#788278]">Biaya Layanan Jastip</dt>
+                  <dd>
+                    {jastipFeeValue !== null
+                      ? formatRupiah(jastipFeeValue)
+                      : 'Belum dikonfigurasi Admin'}
+                  </dd>
+                </div>
+              )}
               <div className="flex justify-between gap-3 font-bold text-[#26352C]">
                 <dt>Total Pembayaran</dt>
-                <dd>{formatRupiah(order.total_estimated_payment)}</dd>
+                <dd>
+                  {isJastip && !hasConfirmedActualPrice
+                    ? `Ongkir ${formatRupiah(order.total_shipping_fee)}`
+                    : formatRupiah(order.total_estimated_payment)}
+                </dd>
               </div>
             </dl>
             {previewCalc.ok && (
@@ -1155,70 +1879,83 @@ function OrderEditorCard({
         </div>
       </div>
 
-      {/* Driver Assignment Section — shown ONLY AFTER order is confirmed */}
-      {isOrderConfirmed && (
-        <div className="mt-5 space-y-4 rounded-xl border border-[#DCE5DC] bg-[#E8F0E8]/50 p-4">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-            <div className="grid flex-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-[#26352C]">
-                  <UserCheck className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
-                  <span>Penugasan Driver</span>
-                </label>
-                <select
-                  value={driverId}
-                  disabled={isOrderFinished}
-                  onChange={(e) => setDriverId(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C] disabled:opacity-60"
-                >
-                  <option value="">Belum ditugaskan</option>
-                  {drivers.map((d) => {
-                    const avail = getDriverAvailability(d.id);
-                    const isCurrent = d.id === order.driver_id;
-                    const disabledOption =
-                      availabilityTableAvailable && avail !== 'available' && !isCurrent;
-                    return (
-                      <option key={d.id} value={d.id} disabled={disabledOption}>
-                        {d.full_name} — {DRIVER_AVAILABILITY_LABELS[avail]}
-                        {isCurrent ? ' (Aktif di pesanan ini)' : ''}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold text-[#26352C]">
-                  Alasan Penggantian (Opsional)
-                </label>
-                <Input
-                  type="text"
-                  value={assignReason}
-                  disabled={isOrderFinished}
-                  onChange={(e) => setAssignReason(e.target.value)}
-                  placeholder="Mis. Driver sebelumnya kendala kendaraan"
-                  className="h-10 bg-white text-xs"
-                />
-              </div>
+      {/* Driver Assignment & Manual Override Section — always visible for operational control */}
+      <div className="mt-5 space-y-4 rounded-xl border border-[#DCE5DC] bg-[#E8F0E8]/50 p-4">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+          <div className="grid flex-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-[#26352C]">
+                <UserCheck className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
+                <span>Penugasan Driver (Override Manual)</span>
+              </label>
+              <select
+                value={driverId}
+                disabled={isOrderFinished}
+                onChange={(e) => setDriverId(e.target.value)}
+                className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C] disabled:opacity-60"
+              >
+                <option value="">Belum ditugaskan</option>
+                {drivers.map((d) => {
+                  const avail = getDriverAvailability(d.id);
+                  const isCurrent = d.id === order.driver_id;
+                  const disabledOption =
+                    availabilityTableAvailable && avail !== 'available' && !isCurrent;
+                  return (
+                    <option key={d.id} value={d.id} disabled={disabledOption}>
+                      {d.full_name} — {DRIVER_AVAILABILITY_LABELS[avail]}
+                      {isCurrent ? ' (Aktif di pesanan ini)' : ''}
+                    </option>
+                  );
+                })}
+              </select>
             </div>
 
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold text-[#26352C]">
+                Alasan Penggantian (Opsional)
+              </label>
+              <Input
+                type="text"
+                value={assignReason}
+                disabled={isOrderFinished}
+                onChange={(e) => setAssignReason(e.target.value)}
+                placeholder="Mis. Driver sebelumnya kendala kendaraan"
+                className="h-10 bg-white text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={redispatching || assigningDriver || saving || isOrderFinished}
+              onClick={() => void handleAutoRedispatch()}
+            >
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', redispatching && 'animate-spin')}
+                aria-hidden="true"
+              />
+              <span>Cari Driver Otomatis</span>
+            </Button>
             <Button
               type="button"
               size="sm"
               disabled={assigningDriver || saving || driverWaBusy || isOrderFinished}
               onClick={() => void handleAssignDriver()}
-              className="shrink-0"
             >
               <Truck className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 {assigningDriver
                   ? 'Menugaskan...'
                   : order.driver_id
-                    ? 'Ganti / Perbarui Driver'
-                    : 'Tugaskan Driver'}
+                    ? 'Ganti Driver Manual'
+                    : 'Tugaskan Manual'}
               </span>
             </Button>
           </div>
+        </div>
 
           {!availabilityTableAvailable && (
             <p className="text-[11px] text-[#8F5B00]">
@@ -1354,7 +2091,6 @@ function OrderEditorCard({
             </div>
           )}
         </div>
-      )}
 
       {/* Unified Order Activity Timeline */}
       <div className="mt-4 rounded-xl border border-[#DCE5DC] bg-white p-4 text-xs">
@@ -1402,6 +2138,16 @@ function OrderEditorCard({
   );
 }
 
+type OrderFilterTab =
+  | 'all'
+  | 'exceptions'
+  | 'area_approval'
+  | 'dp_pending'
+  | 'waiting_driver'
+  | 'active'
+  | 'completed'
+  | 'cancelled';
+
 export function OrdersManagementPanel({
   ordersResult,
   communicationLogsResult,
@@ -1415,11 +2161,109 @@ export function OrdersManagementPanel({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [filterTab, setFilterTab] = useState<OrderFilterTab>('all');
+  const [serviceFilter, setServiceFilter] = useState<'all' | OrderType>('all');
+
+  // Migration 011: Admin exception notifications & DP verification logs
+  const [adminNotifs, setAdminNotifs] = useState<AdminNotificationsQueryResult | null>(null);
+  const [dpLogsResult, setDpLogsResult] = useState<DpVerificationLogsQueryResult | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewTitle, setPreviewTitle] = useState('');
+  const [previewMime, setPreviewMime] = useState<string | null>(null);
 
   const commLogTableAvailable = communicationLogsResult?.tableAvailable ?? false;
   const assignmentsTableAvailable = orderAssignmentsResult?.tableAvailable ?? false;
   const activityLogsTableAvailable = orderActivityLogsResult?.tableAvailable ?? false;
   const availabilityTableAvailable = driverAvailabilityResult?.tableAvailable ?? false;
+
+  const loadExtraOpsData = useCallback(async () => {
+    try {
+      const orderIds = (ordersResult?.orders ?? []).map((o) => o.id);
+      const [notifRes, dpRes] = await Promise.all([
+        fetchAdminNotifications(),
+        fetchOrderDpVerificationLogs(orderIds),
+      ]);
+      setAdminNotifs(notifRes);
+      setDpLogsResult(dpRes);
+    } catch {
+      // Optional when migration 011 has not yet been applied
+    }
+  }, [ordersResult?.orders]);
+
+  useEffect(() => {
+    void loadExtraOpsData();
+  }, [loadExtraOpsData]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    const channel = supabase
+      .channel('admin-ops-alerts')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'admin_notifications' },
+        () => {
+          void loadExtraOpsData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'order_dp_verification_logs' },
+        () => {
+          void loadExtraOpsData();
+        }
+      )
+      .subscribe();
+    return () => {
+      void supabase?.removeChannel(channel);
+    };
+  }, [loadExtraOpsData]);
+
+  const handleOpenDpPreview = async (order: OrderWithDetails) => {
+    if (!order.dp_proof_storage_path) return;
+    setError(null);
+    try {
+      const url = await getDpProofSignedUrl(order.dp_proof_storage_path);
+      setPreviewTitle(`Bukti DP ${order.order_code} (${order.customer_name})`);
+      setPreviewMime(order.dp_proof_mime_type ?? null);
+      setPreviewUrl(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal membuka bukti pembayaran DP.');
+    }
+  };
+
+  const handleOpenJastipPreview = async (
+    storagePath: string,
+    title: string,
+    mime: string | null | undefined,
+  ) => {
+    setError(null);
+    try {
+      const url = await getJastipAssetSignedUrl(storagePath);
+      setPreviewTitle(title);
+      setPreviewMime(mime ?? null);
+      setPreviewUrl(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal membuka lampiran Jastip.');
+    }
+  };
+
+  const handleMarkNotifRead = async (id: string) => {
+    try {
+      await markAdminNotificationRead(id);
+      await loadExtraOpsData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menandai notifikasi.');
+    }
+  };
+
+  const handleMarkAllNotifsRead = async () => {
+    try {
+      await markAllAdminNotificationsRead();
+      await loadExtraOpsData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menandai semua notifikasi.');
+    }
+  };
 
   const availabilityByDriverId = useMemo(() => {
     const map: Record<string, DriverAvailabilityStatus> = {};
@@ -1438,6 +2282,61 @@ export function OrdersManagementPanel({
     return map;
   }, [allProfiles, drivers]);
 
+  const allOrders = ordersResult?.orders ?? [];
+  const serviceScopedOrders = useMemo(() => {
+    if (serviceFilter === 'all') return allOrders;
+    return allOrders.filter((o) => (o.order_type ?? 'regular') === serviceFilter);
+  }, [allOrders, serviceFilter]);
+
+  const counts = useMemo(
+    () => ({
+      all: serviceScopedOrders.length,
+      exceptions: serviceScopedOrders.filter((o) => isExceptionOrder(o)).length,
+      area_approval: serviceScopedOrders.filter(
+        (o) => o.status === 'awaiting_area_approval'
+      ).length,
+      dp_pending: serviceScopedOrders.filter(
+        (o) => o.dp_status === 'pending_verification'
+      ).length,
+      waiting_driver: serviceScopedOrders.filter(
+        (o) => o.status === 'waiting_driver'
+      ).length,
+      active: serviceScopedOrders.filter(
+        (o) => !['completed', 'cancelled'].includes(o.status)
+      ).length,
+      completed: serviceScopedOrders.filter((o) => o.status === 'completed').length,
+      cancelled: serviceScopedOrders.filter((o) => o.status === 'cancelled').length,
+    }),
+    [serviceScopedOrders]
+  );
+
+  const filteredOrders = useMemo(() => {
+    switch (filterTab) {
+      case 'exceptions':
+        return serviceScopedOrders.filter((o) => isExceptionOrder(o));
+      case 'area_approval':
+        return serviceScopedOrders.filter(
+          (o) => o.status === 'awaiting_area_approval'
+        );
+      case 'dp_pending':
+        return serviceScopedOrders.filter(
+          (o) => o.dp_status === 'pending_verification'
+        );
+      case 'waiting_driver':
+        return serviceScopedOrders.filter((o) => o.status === 'waiting_driver');
+      case 'active':
+        return serviceScopedOrders.filter(
+          (o) => !['completed', 'cancelled'].includes(o.status)
+        );
+      case 'completed':
+        return serviceScopedOrders.filter((o) => o.status === 'completed');
+      case 'cancelled':
+        return serviceScopedOrders.filter((o) => o.status === 'cancelled');
+      default:
+        return serviceScopedOrders;
+    }
+  }, [serviceScopedOrders, filterTab]);
+
   if (!ordersResult || !ordersResult.tableAvailable) {
     return (
       <Card className="p-6">
@@ -1450,17 +2349,13 @@ export function OrdersManagementPanel({
             <p className="text-xs leading-relaxed text-[#788278]">
               Jalankan migration{' '}
               <code className="font-mono text-[#26352C]">
-                supabase/migrations/005_fix_profiles_grants_and_rls.sql
+                005_fix_profiles_grants_and_rls.sql
               </code>{' '}
-              terlebih dahulu, lalu{' '}
+              sampai{' '}
               <code className="font-mono text-[#26352C]">
-                supabase/migrations/006_shipping_and_orders.sql
+                012_jastip_custom_and_service_areas.sql
               </code>{' '}
-              dan{' '}
-              <code className="font-mono text-[#26352C]">
-                supabase/migrations/007_order_whatsapp_confirmation.sql
-              </code>{' '}
-              di Supabase SQL Editor untuk mengaktifkan penyimpanan pesanan, snapshot tarif, status komunikasi WhatsApp, dan penugasan driver.
+              di Supabase SQL Editor untuk mengaktifkan pesanan reguler, Jastip Custom Tempat, area layanan, penugasan driver terdekat, dan DP 70%.
             </p>
           </div>
         </div>
@@ -1470,6 +2365,131 @@ export function OrdersManagementPanel({
 
   return (
     <div className="space-y-4">
+      {/* Operational Exception Alerts Panel */}
+      {adminNotifs && adminNotifs.tableAvailable && adminNotifs.notifications.length > 0 && (
+        <Card className="border-amber-200 bg-amber-50/40 p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-amber-800" aria-hidden="true" />
+              <h2 className="font-display text-sm font-bold text-[#26352C]">
+                Pemberitahuan Operasional &amp; Kendala
+              </h2>
+              {adminNotifs.unreadCount > 0 && (
+                <span className="rounded-md bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                  {adminNotifs.unreadCount} belum dibaca
+                </span>
+              )}
+            </div>
+            {adminNotifs.unreadCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void handleMarkAllNotifsRead()}
+              >
+                <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Tandai Semua Dibaca</span>
+              </Button>
+            )}
+          </div>
+          <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-1 text-xs">
+            {adminNotifs.notifications.slice(0, 10).map((n) => (
+              <li
+                key={n.id}
+                className={cn(
+                  'flex flex-col gap-2 rounded-lg border px-3 py-2 sm:flex-row sm:items-center sm:justify-between',
+                  n.is_read
+                    ? 'border-[#DCE5DC] bg-white/80 text-[#788278]'
+                    : 'border-amber-300 bg-white text-[#26352C]'
+                )}
+              >
+                <div className="min-w-0">
+                  <p className="font-bold">
+                    {n.title}{' '}
+                    <span className="font-normal text-[10px] text-[#788278]">
+                      ({ADMIN_NOTIF_CATEGORY_LABELS[n.category] ?? n.category})
+                    </span>
+                  </p>
+                  <p className="text-[11px]">{n.body}</p>
+                </div>
+                {!n.is_read && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void handleMarkNotifRead(n.id)}
+                    className="shrink-0"
+                  >
+                    Tandai Dibaca
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      {/* Service Type Filter */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {(
+          [
+            { key: 'all', label: `Semua Layanan (${allOrders.length})` },
+            {
+              key: 'regular',
+              label: `Pesanan Reguler (${allOrders.filter((o) => (o.order_type ?? 'regular') === 'regular').length})`,
+            },
+            {
+              key: 'custom_jastip',
+              label: `Jastip Custom (${allOrders.filter((o) => o.order_type === 'custom_jastip').length})`,
+            },
+          ] as Array<{ key: 'all' | OrderType; label: string }>
+        ).map((svc) => (
+          <button
+            key={svc.key}
+            type="button"
+            onClick={() => setServiceFilter(svc.key)}
+            className={cn(
+              'rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer tabular-nums',
+              serviceFilter === svc.key
+                ? 'bg-[#26352C] text-white'
+                : 'border border-[#DCE5DC] bg-[#F8F5EC] text-[#26352C] hover:bg-[#E8F0E8]'
+            )}
+          >
+            {svc.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Filter Tabs */}
+      <div className="flex flex-wrap gap-1.5">
+        {(
+          [
+            { key: 'all', label: `Semua (${counts.all})` },
+            { key: 'exceptions', label: `Perlu Penanganan (${counts.exceptions})` },
+            { key: 'area_approval', label: `Persetujuan Area (${counts.area_approval})` },
+            { key: 'dp_pending', label: `Verifikasi DP (${counts.dp_pending})` },
+            { key: 'waiting_driver', label: `Menunggu Driver (${counts.waiting_driver})` },
+            { key: 'active', label: `Aktif (${counts.active})` },
+            { key: 'completed', label: `Selesai (${counts.completed})` },
+            { key: 'cancelled', label: `Dibatalkan (${counts.cancelled})` },
+          ] as Array<{ key: OrderFilterTab; label: string }>
+        ).map((tab) => (
+          <button
+            key={tab.key}
+            type="button"
+            onClick={() => setFilterTab(tab.key)}
+            className={cn(
+              'rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer tabular-nums',
+              filterTab === tab.key
+                ? 'bg-[#245C43] text-white'
+                : 'border border-[#DCE5DC] bg-white text-[#26352C] hover:bg-[#E8F0E8]'
+            )}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
       {ordersResult.errorMessage && (
         <div
           role="alert"
@@ -1521,22 +2541,22 @@ export function OrdersManagementPanel({
             <code className="font-mono font-semibold">
               supabase/migrations/007_order_whatsapp_confirmation.sql
             </code>{' '}
-            di Supabase SQL Editor. Konfirmasi ongkir final dan tautan WhatsApp tetap berjalan normal.
+            di Supabase SQL Editor.
           </span>
         </div>
       )}
 
-      {ordersResult.orders.length === 0 ? (
+      {filteredOrders.length === 0 ? (
         <Card className="p-8 text-center">
           <p className="text-sm font-semibold text-[#26352C]">
-            Belum ada pesanan yang tersimpan
+            Tidak ada pesanan pada filter ini
           </p>
           <p className="mt-1 text-xs text-[#788278]">
-            Draf pesanan yang dikirim pembeli dari halaman Hitung Ongkir &amp; Pesan akan tampil di sini untuk verifikasi jarak, konfirmasi ongkir final, pengiriman konfirmasi WhatsApp, dan penugasan driver.
+            Pesanan baru otomatis masuk ke pencarian driver tanpa perlu konfirmasi manual Admin. Halaman ini menampilkan pesanan yang perlu dipantau, verifikasi DP 70%, dan kendala operasional.
           </p>
         </Card>
       ) : (
-        ordersResult.orders.map((order) => (
+        filteredOrders.map((order) => (
           <OrderEditorCard
             key={order.id}
             order={order}
@@ -1546,11 +2566,20 @@ export function OrdersManagementPanel({
             assignmentsTableAvailable={assignmentsTableAvailable}
             activityLogs={orderActivityLogsResult?.logsByOrderId[order.id] ?? []}
             activityLogsTableAvailable={activityLogsTableAvailable}
+            dpLogs={dpLogsResult?.logsByOrderId[order.id] ?? []}
+            dpLogsTableAvailable={dpLogsResult?.tableAvailable ?? false}
             availabilityByDriverId={availabilityByDriverId}
             availabilityTableAvailable={availabilityTableAvailable}
             drivers={drivers}
             profilesById={profilesById}
-            onUpdated={onUpdated}
+            onUpdated={async () => {
+              await onUpdated();
+              await loadExtraOpsData();
+            }}
+            onOpenDpPreview={(o) => void handleOpenDpPreview(o)}
+            onOpenJastipPreview={(path, title, mime) =>
+              void handleOpenJastipPreview(path, title, mime)
+            }
             onFeedback={(msg) => {
               setError(null);
               setWarning(null);
@@ -1568,6 +2597,48 @@ export function OrdersManagementPanel({
             }}
           />
         ))
+      )}
+
+      {/* Signed-URL DP Proof Preview Modal */}
+      {previewUrl && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={previewTitle}
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-xl space-y-3">
+            <div className="flex items-center justify-between gap-2 border-b border-[#DCE5DC] pb-2">
+              <h3 className="text-sm font-bold text-[#26352C]">{previewTitle}</h3>
+              <button
+                type="button"
+                onClick={() => setPreviewUrl(null)}
+                className="rounded-lg p-1 text-[#788278] hover:bg-[#F8F5EC] cursor-pointer"
+                aria-label="Tutup pratinjau bukti DP"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {previewMime === 'application/pdf' ? (
+              <div className="space-y-3 text-center text-xs">
+                <p className="text-[#788278]">
+                  Bukti DP berupa dokumen PDF (tautan berlaku 5 menit).
+                </p>
+                <Button asChild size="sm">
+                  <a href={previewUrl} target="_blank" rel="noopener noreferrer">
+                    Buka Dokumen PDF
+                  </a>
+                </Button>
+              </div>
+            ) : (
+              <img
+                src={previewUrl}
+                alt={previewTitle}
+                className="mx-auto max-h-[65vh] w-auto rounded-xl border border-[#DCE5DC] object-contain"
+              />
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

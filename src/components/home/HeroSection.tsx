@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { MapPin, Search } from 'lucide-react';
+import { MapPin, Search, Store } from 'lucide-react';
 import { Button } from '@/src/components/ui/button';
 import { Input } from '@/src/components/ui/input';
 
@@ -66,16 +66,22 @@ export function HeroSection() {
               </Button>
             </form>
 
-            {/* Primary Map CTA */}
-            <div className="mt-5 flex flex-wrap items-center gap-4">
+            {/* Primary Service CTAs */}
+            <div className="mt-5 flex flex-wrap items-center gap-3">
               <Button asChild variant="secondary" size="default">
                 <Link to="/jelajah">
                   <MapPin className="h-4 w-4" aria-hidden="true" />
                   <span>Buka Peta UMKM</span>
                 </Link>
               </Button>
-              <span className="text-xs text-[#788278]">
-                Menampilkan data contoh ilustratif untuk pratinjau tahap awal
+              <Button asChild variant="outline" size="default">
+                <Link to="/jastip">
+                  <Store className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
+                  <span>Jastip Custom Tempat</span>
+                </Link>
+              </Button>
+              <span className="w-full text-xs text-[#788278] sm:w-auto">
+                Pesan dari UMKM terdaftar atau titip beli dari lokasi pilihan Anda
               </span>
             </div>
           </div>

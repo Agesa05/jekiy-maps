@@ -85,22 +85,96 @@ export type RoutingStatus =
   | 'missing_coordinates'
   | 'pending_admin_review';
 
+export type OrderType = 'regular' | 'custom_jastip';
+
+export type ServiceAreaStatus = 'inside' | 'outside' | 'unknown';
+
+export type ServiceAreaReviewStatus = 'not_required' | 'pending' | 'approved' | 'rejected';
+
+export type JastipItemAvailabilityStatus = 'pending' | 'available' | 'partial' | 'unavailable';
+
 export type OrderLifecycleStatus =
-  | 'awaiting_admin_confirmation'
-  | 'confirmed'
-  | 'driver_assigned'
+  | 'waiting_driver'
+  | 'awaiting_area_approval'
+  | 'awaiting_driver_acceptance'
   | 'heading_to_umkm'
-  | 'picking_up'
+  | 'checking_availability'
+  | 'awaiting_price_confirmation'
+  | 'awaiting_dp_payment'
+  | 'dp_pending_verification'
+  | 'dp_verified'
+  | 'purchasing'
   | 'picked_up'
   | 'delivering'
   | 'completed'
-  | 'cancelled';
+  | 'issue_reported'
+  | 'cancelled'
+  // Legacy statuses kept for backward compatibility
+  | 'awaiting_admin_confirmation'
+  | 'confirmed'
+  | 'driver_assigned'
+  | 'picking_up';
 
 export type PaymentStatus = 'unpaid' | 'paid' | 'refunded';
 
 export type SettlementStatus = 'pending' | 'settled';
 
 export type DriverAvailabilityStatus = 'available' | 'busy' | 'offline';
+
+export type DpStatus =
+  | 'not_required'
+  | 'waiting_availability'
+  | 'awaiting_payment'
+  | 'pending_verification'
+  | 'verified'
+  | 'rejected';
+
+export type DpPaymentMethod = 'bank_transfer' | 'qris';
+
+export type DpVerificationEventType =
+  | 'dp_required'
+  | 'dp_recalculated'
+  | 'dp_proof_submitted'
+  | 'dp_verified'
+  | 'dp_rejected'
+  | 'dp_resubmitted';
+
+export type ProductsAvailabilityStatus = 'unchecked' | 'available' | 'partial' | 'unavailable';
+
+export type DispatchStatus =
+  | 'searching'
+  | 'offered'
+  | 'accepted'
+  | 'waiting_driver'
+  | 'manual';
+
+export type IssueCategory =
+  | 'no_driver'
+  | 'driver_rejected_timeout'
+  | 'product_unavailable'
+  | 'dp_payment_issue'
+  | 'address_issue'
+  | 'other';
+
+export type OfferStatus =
+  | 'offered'
+  | 'accepted'
+  | 'rejected'
+  | 'expired'
+  | 'reassigned'
+  | 'cancelled'
+  | 'completed';
+
+export type AdminNotificationCategory =
+  | 'no_driver'
+  | 'driver_rejected_timeout'
+  | 'product_unavailable'
+  | 'out_of_area_jastip'
+  | 'jastip_price_issue'
+  | 'dp_pending_verification'
+  | 'dp_payment_issue'
+  | 'address_issue'
+  | 'other';
 
 export type WhatsAppConfirmationStatus =
   | 'not_sent'
@@ -118,9 +192,29 @@ export type OrderCommunicationEventType =
 
 export type OrderActivityType =
   | 'order_confirmed'
+  | 'order_auto_created'
+  | 'area_review_approved'
+  | 'area_review_rejected'
   | 'driver_assigned'
   | 'driver_changed'
   | 'driver_unassigned'
+  | 'driver_offered'
+  | 'driver_accepted'
+  | 'driver_rejected'
+  | 'driver_offer_expired'
+  | 'no_driver_available'
+  | 'products_available'
+  | 'products_unavailable'
+  | 'jastip_price_proposed'
+  | 'jastip_price_recalculated'
+  | 'jastip_price_approved'
+  | 'dp_proof_submitted'
+  | 'dp_verified'
+  | 'dp_rejected'
+  | 'receipt_uploaded'
+  | 'issue_reported'
+  | 'issue_resolved'
+  | 'final_payment_collected'
   | 'status_changed'
   | 'order_completed'
   | 'whatsapp_notification';
@@ -140,6 +234,9 @@ export interface OrderCommunicationLogRow {
 export interface DriverAvailabilityRow {
   driver_id: string;
   availability_status: DriverAvailabilityStatus;
+  last_latitude?: number | null;
+  last_longitude?: number | null;
+  location_updated_at?: string | null;
   updated_at: string;
 }
 
@@ -151,6 +248,11 @@ export interface OrderAssignmentRow {
   assigned_at: string;
   unassigned_at: string | null;
   is_active: boolean;
+  offer_status?: OfferStatus;
+  offer_expires_at?: string | null;
+  responded_at?: string | null;
+  distance_to_pickup_km?: number | null;
+  rejection_reason?: string | null;
   change_reason: string | null;
 }
 
@@ -162,6 +264,31 @@ export interface OrderActivityLogRow {
   to_value: string | null;
   notes: string | null;
   actor_id: string | null;
+  created_at: string;
+}
+
+export interface OrderDpVerificationLogRow {
+  id: string;
+  order_id: string;
+  event_type: DpVerificationEventType;
+  payment_method: DpPaymentMethod | null;
+  amount: number | null;
+  proof_storage_path: string | null;
+  previous_status: string | null;
+  new_status: string;
+  notes: string | null;
+  actor_id: string | null;
+  created_at: string;
+}
+
+export interface AdminNotificationRow {
+  id: string;
+  order_id: string | null;
+  category: AdminNotificationCategory;
+  title: string;
+  body: string;
+  is_read: boolean;
+  read_at: string | null;
   created_at: string;
 }
 
@@ -227,9 +354,71 @@ export interface OrderRow {
   driver_assigned_by?: string | null;
   driver_accepted_at?: string | null;
   heading_to_umkm_at?: string | null;
+  checking_availability_at?: string | null;
+  purchasing_at?: string | null;
   picked_up_at?: string | null;
   delivering_at?: string | null;
   completed_at?: string | null;
+  // Migration 011: DP 70% fields
+  dp_required?: boolean;
+  dp_percent?: number;
+  dp_amount?: number;
+  remaining_product_amount?: number;
+  final_payment_due?: number | null;
+  final_payment_collected_at?: string | null;
+  dp_status?: DpStatus;
+  dp_payment_method?: DpPaymentMethod | null;
+  dp_amount_submitted?: number | null;
+  dp_paid_at?: string | null;
+  dp_proof_storage_path?: string | null;
+  dp_proof_file_name?: string | null;
+  dp_proof_mime_type?: string | null;
+  dp_proof_uploaded_at?: string | null;
+  dp_buyer_note?: string | null;
+  dp_verified_at?: string | null;
+  dp_verified_by?: string | null;
+  dp_rejected_at?: string | null;
+  dp_rejection_reason?: string | null;
+  // Migration 011: product availability check
+  products_availability_status?: ProductsAvailabilityStatus;
+  products_checked_at?: string | null;
+  products_checked_by?: string | null;
+  products_availability_note?: string | null;
+  // Migration 011: auto-dispatch
+  dispatch_status?: DispatchStatus;
+  dispatch_offer_expires_at?: string | null;
+  dispatch_attempt_count?: number;
+  // Migration 011: exception/issue reporting
+  issue_category?: IssueCategory | null;
+  issue_description?: string | null;
+  issue_reported_at?: string | null;
+  issue_reported_by?: string | null;
+  issue_resolved_at?: string | null;
+  // Migration 012: regular vs custom_jastip separation & service area
+  order_type?: OrderType;
+  pickup_place_name?: string | null;
+  pickup_address?: string | null;
+  pickup_latitude?: number | null;
+  pickup_longitude?: number | null;
+  pickup_location_notes?: string | null;
+  service_area_status?: ServiceAreaStatus;
+  service_area_id?: string | null;
+  service_area_name_snapshot?: string | null;
+  service_area_review_status?: ServiceAreaReviewStatus;
+  service_area_reviewed_at?: string | null;
+  service_area_reviewed_by?: string | null;
+  service_area_review_note?: string | null;
+  jastip_service_fee?: number | null;
+  jastip_fee_configured?: boolean;
+  actual_product_subtotal?: number | null;
+  actual_price_confirmed_at?: string | null;
+  actual_price_confirmed_by?: string | null;
+  buyer_price_approved_at?: string | null;
+  buyer_price_approved_by?: string | null;
+  purchase_receipt_storage_path?: string | null;
+  purchase_receipt_file_name?: string | null;
+  purchase_receipt_mime_type?: string | null;
+  purchase_receipt_uploaded_at?: string | null;
   status: OrderLifecycleStatus;
   payment_status: PaymentStatus;
   settlement_status: SettlementStatus;
@@ -272,9 +461,53 @@ export interface OrderItemRow {
   line_total: number;
 }
 
+export interface ServiceAreaRow {
+  id: string;
+  name: string;
+  center_latitude: number;
+  center_longitude: number;
+  radius_km: number;
+  is_active: boolean;
+  priority: number;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+  updated_by: string | null;
+}
+
+export interface JastipSettingsRow {
+  id: number;
+  is_configured: boolean;
+  jastip_service_fee: number | null;
+  offer_timeout_seconds: number;
+  notes: string | null;
+  updated_at: string;
+  updated_by: string | null;
+}
+
+export interface CustomJastipItemRow {
+  id: string;
+  order_id: string;
+  item_order: number;
+  item_name: string;
+  quantity: number;
+  item_notes: string | null;
+  reference_photo_path: string | null;
+  reference_photo_name: string | null;
+  reference_photo_mime: string | null;
+  availability_status: JastipItemAvailabilityStatus;
+  found_quantity: number;
+  actual_unit_price: number | null;
+  actual_line_total: number;
+  driver_item_note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface OrderWithDetails extends OrderRow {
   order_stops: OrderStopRow[];
   order_items: OrderItemRow[];
+  custom_jastip_items?: CustomJastipItemRow[];
 }
 
 export type DepositStatus =

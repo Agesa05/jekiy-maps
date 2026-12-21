@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/src/hooks/useAuth';
 import { usePublicUmkm } from '@/src/hooks/usePublicUmkm';
+import { calculateDpBreakdown, DP_THRESHOLD_AMOUNT } from '@/src/lib/dp';
+import { ORDER_STATUS_LABELS } from '@/src/lib/orderStatus';
 import {
   buildAdminWhatsAppUrl,
   calculateShippingBreakdown,
@@ -27,6 +29,7 @@ import {
   type ShippingTariff,
 } from '@/src/lib/shipping';
 import { formatRupiah } from '@/src/lib/utils';
+import type { OrderWithDetails } from '@/src/types';
 import {
   reverseGeocode,
   searchPlacesInKotagajah,
@@ -93,9 +96,10 @@ export function ShippingCalculatorPage() {
   const [routeResult, setRouteResult] = useState<RouteCalculationResult | null>(null);
   const routeAbortRef = useRef<AbortController | null>(null);
 
-  // Save draft order state
+  // Save / auto-dispatch order state
   const [savingOrder, setSavingOrder] = useState(false);
   const [savedOrderCode, setSavedOrderCode] = useState<string | null>(null);
+  const [savedOrder, setSavedOrder] = useState<OrderWithDetails | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const saveOrderLockRef = useRef(false);
@@ -177,10 +181,36 @@ export function ShippingCalculatorPage() {
     return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : 0;
   }, [cartLines.length, cartSubtotal, manualSubtotal]);
 
+  const dpPreview = useMemo(
+    () =>
+      calculateDpBreakdown(
+        effectiveProductSubtotal,
+        routeResult?.status === 'calculated' && routeResult.totalDistanceKm !== null
+          ? calculateShippingBreakdown({
+              routeDistanceKm: routeResult.totalDistanceKm,
+              totalUmkm: Math.max(1, selectedStops.length),
+              productSubtotal: effectiveProductSubtotal,
+              tariff,
+            }).ok
+            ? (
+                calculateShippingBreakdown({
+                  routeDistanceKm: routeResult.totalDistanceKm,
+                  totalUmkm: Math.max(1, selectedStops.length),
+                  productSubtotal: effectiveProductSubtotal,
+                  tariff,
+                }) as { ok: true; breakdown: { totalShippingFee: number } }
+              ).breakdown.totalShippingFee
+            : null
+          : null
+      ),
+    [effectiveProductSubtotal, routeResult, selectedStops.length, tariff]
+  );
+
   // Automatic OSRM OpenStreetMap road routing whenever stops or buyer pin change
   const runRoadRouting = useCallback(async () => {
     routeAbortRef.current?.abort();
     setSavedOrderCode(null);
+    setSavedOrder(null);
 
     if (selectedStops.length === 0) {
       setRouteResult(null);
@@ -468,6 +498,10 @@ export function ShippingCalculatorPage() {
       setActionError('Lengkapi alamat pengantaran (minimal 5 karakter).');
       return;
     }
+    if (effectiveProductSubtotal <= 0) {
+      setActionError('Pilih menu produk atau isi total harga produk lebih dari Rp0.');
+      return;
+    }
 
     saveOrderLockRef.current = true;
     setSavingOrder(true);
@@ -509,11 +543,13 @@ export function ShippingCalculatorPage() {
         })),
       });
       setSavedOrderCode(created.order_code);
+      setSavedOrder(created);
+      const statusText = ORDER_STATUS_LABELS[created.status] ?? created.status;
       setActionFeedback(
-        `Draf pesanan ${created.order_code} tersimpan di database dan menunggu konfirmasi ongkir final oleh Admin JEKIY.`
+        `Pesanan ${created.order_code} berhasil dibuat! Status saat ini: ${statusText}. Pantau perkembangan & pembayaran DP di halaman Pelanggan.`
       );
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Gagal menyimpan draf pesanan.');
+      setActionError(err instanceof Error ? err.message : 'Gagal membuat pesanan.');
     } finally {
       setSavingOrder(false);
       saveOrderLockRef.current = false;
@@ -971,6 +1007,56 @@ export function ShippingCalculatorPage() {
                   </div>
                 </dl>
 
+                {/* DP 70% Rule Preview */}
+                {effectiveProductSubtotal > 0 && (
+                  <div
+                    className={
+                      dpPreview.dpRequired
+                        ? 'rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs space-y-1.5'
+                        : 'rounded-xl border border-[#DCE5DC] bg-[#E8F0E8]/60 p-3.5 text-xs space-y-1'
+                    }
+                  >
+                    <p
+                      className={
+                        dpPreview.dpRequired
+                          ? 'font-bold text-amber-900'
+                          : 'font-bold text-[#245C43]'
+                      }
+                    >
+                      {dpPreview.dpRequired
+                        ? `Wajib DP 70% (produk di atas ${formatRupiah(DP_THRESHOLD_AMOUNT)})`
+                        : `Tanpa DP (produk ≤ ${formatRupiah(DP_THRESHOLD_AMOUNT)})`}
+                    </p>
+                    {dpPreview.dpRequired ? (
+                      <>
+                        <div className="flex justify-between text-amber-900 tabular-nums">
+                          <span>DP 70% (dari harga produk)</span>
+                          <strong>{formatRupiah(dpPreview.dpAmount)}</strong>
+                        </div>
+                        <div className="flex justify-between text-amber-800 tabular-nums">
+                          <span>Sisa produk (30%)</span>
+                          <span>{formatRupiah(dpPreview.remainingProductAmount)}</span>
+                        </div>
+                        <div className="flex justify-between text-amber-900 border-t border-amber-200/80 pt-1 tabular-nums">
+                          <span>Pembayaran akhir saat diterima</span>
+                          <strong>
+                            {dpPreview.finalPaymentDue !== null
+                              ? formatRupiah(dpPreview.finalPaymentDue)
+                              : '—'}
+                          </strong>
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-amber-800 pt-1">
+                          DP baru dibayar <strong>setelah driver memastikan produk tersedia</strong> di UMKM. Ongkir tidak dikenai DP.
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-[11px] leading-relaxed text-[#245C43]/90">
+                        Tidak ada pembayaran DP. Anda cukup membayar total produk dan ongkir saat pesanan diterima.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {routeResult?.status === 'calculated' && routeResult.legs.length > 1 && (
                   <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC] p-3 space-y-1.5 text-[11px]">
                     <p className="font-semibold text-[#26352C]">Rincian Segmen Rute:</p>
@@ -987,70 +1073,91 @@ export function ShippingCalculatorPage() {
               </>
             )}
 
-            {/* Primary WhatsApp Admin Order Action */}
+            {/* Primary Automatic Order & Dispatch Action */}
             <div className="space-y-2.5 border-t border-[#DCE5DC] pt-4">
+              {ordersTableAvailable && user ? (
+                <div className="space-y-2">
+                  <Button
+                    type="button"
+                    size="lg"
+                    onClick={() => void handleSaveOrderDraft()}
+                    disabled={savingOrder || selectedStops.length === 0 || Boolean(savedOrderCode)}
+                    className="w-full"
+                  >
+                    {savingOrder ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Save className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span>
+                      {savingOrder
+                        ? 'Membuat & Mencari Driver...'
+                        : savedOrderCode
+                          ? `Pesanan Dibuat (${savedOrderCode})`
+                          : 'Pesan & Cari Driver Otomatis'}
+                    </span>
+                  </Button>
+
+                  {savedOrder && (
+                    <div className="rounded-xl border border-[#5B8C68]/40 bg-[#E8F0E8]/70 p-3 text-xs space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-[#245C43]">
+                          {savedOrder.order_code}
+                        </span>
+                        <span className="font-semibold text-[#245C43]">
+                          {ORDER_STATUS_LABELS[savedOrder.status]}
+                        </span>
+                      </div>
+                      <Button asChild size="sm" className="w-full">
+                        <Link to="/pelanggan">Pantau Pesanan &amp; Pembayaran DP</Link>
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSavedOrderCode(null);
+                          setSavedOrder(null);
+                          setActionFeedback(null);
+                        }}
+                        className="w-full text-center text-[11px] font-medium text-[#245C43] hover:underline cursor-pointer"
+                      >
+                        Buat pesanan baru lainnya
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC] p-3 text-[11px] text-[#26352C]">
+                  <p>
+                    <Link to="/masuk" className="font-bold text-[#245C43] hover:underline">
+                      Masuk ke akun
+                    </Link>{' '}
+                    agar pesanan otomatis masuk ke sistem pencarian driver terdekat dan dapat dipantau secara langsung.
+                  </p>
+                </div>
+              )}
+
               {whatsAppUrl ? (
-                <Button asChild size="lg" className="w-full">
+                <Button asChild size="sm" variant="outline" className="w-full">
                   <a href={whatsAppUrl} target="_blank" rel="noopener noreferrer">
                     <MessageCircle className="h-4 w-4" aria-hidden="true" />
-                    <span>Pesan via WhatsApp Admin JEKIY</span>
+                    <span>Hubungi / Kirim Ringkasan ke WhatsApp Admin</span>
                   </a>
                 </Button>
               ) : (
                 <Button
                   type="button"
-                  size="lg"
+                  size="sm"
                   variant="outline"
                   onClick={() => void handleCopySummary()}
                   className="w-full"
                 >
                   <Copy className="h-4 w-4" aria-hidden="true" />
-                  <span>Salin Ringkasan untuk Admin JEKIY</span>
+                  <span>Salin Ringkasan Estimasi</span>
                 </Button>
               )}
 
-              {!whatsAppUrl && (
-                <p className="text-[11px] text-[#788278]">
-                  Nomor WhatsApp Admin JEKIY belum dikonfigurasi pada menu Pengaturan Ongkir.
-                </p>
-              )}
-
-              {ordersTableAvailable && user && (
-                <div className="space-y-1.5">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => void handleSaveOrderDraft()}
-                    disabled={savingOrder || selectedStops.length === 0 || Boolean(savedOrderCode)}
-                    className="w-full"
-                  >
-                    <Save className="h-4 w-4" aria-hidden="true" />
-                    <span>
-                      {savingOrder
-                        ? 'Menyimpan Draf...'
-                        : savedOrderCode
-                          ? `Draf Tersimpan (${savedOrderCode})`
-                          : 'Simpan Draf Pesanan ke Akun'}
-                    </span>
-                  </Button>
-                  {savedOrderCode && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSavedOrderCode(null);
-                        setActionFeedback(null);
-                      }}
-                      className="w-full text-center text-[11px] font-medium text-[#245C43] hover:underline cursor-pointer"
-                    >
-                      Buat draf pesanan baru lainnya
-                    </button>
-                  )}
-                </div>
-              )}
-
               <p className="rounded-lg bg-[#F8F5EC] px-3 py-2 text-[11px] leading-relaxed text-[#788278]">
-                Membuka WhatsApp <strong className="text-[#26352C]">bukan bukti pesanan telah tersimpan</strong>. Pesanan baru diproses setelah Admin JEKIY memeriksa dan mengonfirmasi ongkir final.
+                Pesanan yang dibuat melalui tombol <strong className="text-[#26352C]">Pesan &amp; Cari Driver Otomatis</strong> langsung masuk ke antrean driver terdekat tanpa menunggu konfirmasi manual Admin.
               </p>
             </div>
           </Card>

@@ -15,6 +15,7 @@ import { DriverCommissionPage } from '@/src/pages/DriverCommissionPage';
 import { OwnerDashboardPage } from '@/src/pages/OwnerDashboardPage';
 import { AdminDashboardPage } from '@/src/pages/AdminDashboardPage';
 import { ShippingCalculatorPage } from '@/src/pages/ShippingCalculatorPage';
+import { JastipCustomPage } from '@/src/pages/JastipCustomPage';
 import { NotFoundPage } from '@/src/pages/NotFoundPage';
 
 function ScrollToTop() {
@@ -37,6 +38,7 @@ export default function App() {
             <Route path="/umkm/:slug" element={<UmkmDetailPage />} />
             <Route path="/pesan" element={<ShippingCalculatorPage />} />
             <Route path="/ongkir" element={<ShippingCalculatorPage />} />
+            <Route path="/jastip" element={<JastipCustomPage />} />
             <Route path="/masuk" element={<LoginPage />} />
             <Route path="/daftar" element={<RegisterPage />} />
             <Route

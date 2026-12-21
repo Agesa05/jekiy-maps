@@ -4,15 +4,21 @@ import {
   validateShippingTariff,
   type ShippingTariff,
 } from '@/src/lib/shipping';
+import { validateDpProofFile, isSafeDpProofPath } from '@/src/lib/dp';
+import { OFFER_TIMEOUT_SECONDS } from '@/src/lib/dispatch';
 import type {
+  AdminNotificationRow,
+  DpPaymentMethod,
   DriverAvailabilityRow,
   DriverAvailabilityStatus,
   DriverNotificationRow,
+  IssueCategory,
   OrderActivityLogRow,
   OrderActivityType,
   OrderAssignmentRow,
   OrderCommunicationEventType,
   OrderCommunicationLogRow,
+  OrderDpVerificationLogRow,
   OrderLifecycleStatus,
   OrderWithDetails,
   PaymentStatus,
@@ -21,6 +27,8 @@ import type {
   ShippingSettingsRow,
   WhatsAppConfirmationStatus,
 } from '@/src/types';
+
+export const DP_PROOFS_BUCKET = 'dp-proofs';
 
 export interface ShippingSettingsResult {
   tariff: ShippingTariff;
@@ -220,7 +228,7 @@ export interface OrdersQueryResult {
   errorMessage: string | null;
 }
 
-const ORDER_WITH_DETAILS_SELECT = `
+const ORDER_WITH_DETAILS_SELECT_BASE = `
   *,
   order_stops (
     id,
@@ -246,6 +254,34 @@ const ORDER_WITH_DETAILS_SELECT = `
   )
 `;
 
+const ORDER_WITH_DETAILS_SELECT = `
+  ${ORDER_WITH_DETAILS_SELECT_BASE},
+  custom_jastip_items (
+    id,
+    order_id,
+    item_order,
+    item_name,
+    quantity,
+    item_notes,
+    reference_photo_path,
+    reference_photo_name,
+    reference_photo_mime,
+    availability_status,
+    found_quantity,
+    actual_unit_price,
+    actual_line_total,
+    driver_item_note,
+    created_at,
+    updated_at
+  )
+`;
+
+function isMissingCustomJastipRelationError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = (error.message ?? '').toLowerCase();
+  return msg.includes('custom_jastip_items');
+}
+
 function normalizeOrders(raw: unknown): OrderWithDetails[] {
   const list = (raw ?? []) as OrderWithDetails[];
   return list.map((order) => ({
@@ -254,6 +290,9 @@ function normalizeOrders(raw: unknown): OrderWithDetails[] {
       (a, b) => a.pickup_order - b.pickup_order
     ),
     order_items: order.order_items ?? [],
+    custom_jastip_items: [...(order.custom_jastip_items ?? [])].sort(
+      (a, b) => a.item_order - b.item_order
+    ),
   }));
 }
 
@@ -337,6 +376,19 @@ export async function createOrderDraftInSupabase(
     }
   }
 
+  // Trigger automatic nearest-driver dispatch immediately (best-effort if migration 011 isn't applied yet)
+  try {
+    const { error: dispatchErr } = await client.rpc('dispatch_order_to_nearest_driver', {
+      p_order_id: orderId,
+      p_offer_timeout_seconds: null,
+    });
+    if (dispatchErr && !isMissingFunctionError(dispatchErr)) {
+      console.warn('Auto-dispatch warning:', dispatchErr.message);
+    }
+  } catch (dispatchErr) {
+    console.warn('Auto-dispatch warning:', dispatchErr);
+  }
+
   const { data: fullOrder, error: reloadError } = await client
     .from('orders')
     .select(ORDER_WITH_DETAILS_SELECT)
@@ -352,10 +404,19 @@ export async function createOrderDraftInSupabase(
 
 export async function fetchAllOrdersForAdmin(): Promise<OrdersQueryResult> {
   const client = requireSupabaseClient();
-  const { data, error } = await client
+  let { data, error } = await client
     .from('orders')
     .select(ORDER_WITH_DETAILS_SELECT)
     .order('created_at', { ascending: false });
+
+  if (error && isMissingCustomJastipRelationError(error)) {
+    const retry = await client
+      .from('orders')
+      .select(ORDER_WITH_DETAILS_SELECT_BASE)
+      .order('created_at', { ascending: false });
+    data = retry.data as typeof data;
+    error = retry.error;
+  }
 
   if (error) {
     if (isMissingTableError(error)) {
@@ -383,11 +444,21 @@ export async function fetchAssignedOrdersForDriver(
   driverId: string
 ): Promise<OrdersQueryResult> {
   const client = requireSupabaseClient();
-  const { data, error } = await client
+  let { data, error } = await client
     .from('orders')
     .select(ORDER_WITH_DETAILS_SELECT)
     .eq('driver_id', driverId)
     .order('created_at', { ascending: false });
+
+  if (error && isMissingCustomJastipRelationError(error)) {
+    const retry = await client
+      .from('orders')
+      .select(ORDER_WITH_DETAILS_SELECT_BASE)
+      .eq('driver_id', driverId)
+      .order('created_at', { ascending: false });
+    data = retry.data as typeof data;
+    error = retry.error;
+  }
 
   if (error) {
     if (isMissingTableError(error)) {
@@ -413,11 +484,21 @@ export async function fetchAssignedOrdersForDriver(
 
 export async function fetchCustomerOrders(customerId: string): Promise<OrdersQueryResult> {
   const client = requireSupabaseClient();
-  const { data, error } = await client
+  let { data, error } = await client
     .from('orders')
     .select(ORDER_WITH_DETAILS_SELECT)
     .eq('customer_id', customerId)
     .order('created_at', { ascending: false });
+
+  if (error && isMissingCustomJastipRelationError(error)) {
+    const retry = await client
+      .from('orders')
+      .select(ORDER_WITH_DETAILS_SELECT_BASE)
+      .eq('customer_id', customerId)
+      .order('created_at', { ascending: false });
+    data = retry.data as typeof data;
+    error = retry.error;
+  }
 
   if (error) {
     if (isMissingTableError(error)) {
@@ -1140,4 +1221,445 @@ export async function updateDriverWaNotificationStatusAsAdmin(
     waColumnsAvailable: true,
   };
 }
+
+// ----------------------------------------------------------------------------
+// Migration 011: Auto-Dispatch, Nearest Driver GPS, 9-Step Driver Flow,
+// 70% DP Proof & Manual Verification, Issue Reporting, Admin Notifications
+// ----------------------------------------------------------------------------
+
+async function reloadOrderWithDetails(orderId: string): Promise<OrderWithDetails> {
+  const client = requireSupabaseClient();
+  const { data, error } = await client
+    .from('orders')
+    .select(ORDER_WITH_DETAILS_SELECT)
+    .eq('id', orderId)
+    .single();
+
+  if (error) {
+    throw new Error(`Gagal memuat ulang rincian pesanan: ${error.message}`);
+  }
+  return normalizeOrders([data])[0];
+}
+
+export async function dispatchOrderToNearestDriver(
+  orderId: string,
+  timeoutSeconds?: number | null
+): Promise<{ order: OrderWithDetails; migration011Available: boolean }> {
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('dispatch_order_to_nearest_driver', {
+    p_order_id: orderId,
+    p_offer_timeout_seconds: timeoutSeconds ?? null,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      return {
+        order: await reloadOrderWithDetails(orderId),
+        migration011Available: false,
+      };
+    }
+    throw new Error(error.message || 'Gagal mencari driver terdekat.');
+  }
+
+  return {
+    order: await reloadOrderWithDetails(orderId),
+    migration011Available: true,
+  };
+}
+
+export async function updateDriverLocationAndAvailability(
+  status: DriverAvailabilityStatus,
+  latitude?: number | null,
+  longitude?: number | null
+): Promise<{ row: DriverAvailabilityRow | null; migration011Available: boolean }> {
+  const client = requireSupabaseClient();
+  const { data, error } = await client.rpc('update_driver_location_and_availability', {
+    p_availability_status: status,
+    p_latitude: latitude ?? null,
+    p_longitude: longitude ?? null,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      return { row: null, migration011Available: false };
+    }
+    throw new Error(error.message || 'Gagal memperbarui lokasi dan ketersediaan driver.');
+  }
+
+  return {
+    row: data as DriverAvailabilityRow,
+    migration011Available: true,
+  };
+}
+
+export async function respondToDriverOffer(
+  orderId: string,
+  decision: 'accept' | 'reject',
+  reason?: string
+): Promise<OrderWithDetails> {
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('respond_to_driver_offer', {
+    p_order_id: orderId,
+    p_decision: decision,
+    p_reason: reason?.trim() || null,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi penawaran tugas otomatis belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal merespons penawaran tugas.');
+  }
+
+  return reloadOrderWithDetails(orderId);
+}
+
+export async function expireStaleDriverOffer(orderId: string): Promise<void> {
+  try {
+    const client = requireSupabaseClient();
+    const { error } = await client.rpc('expire_stale_driver_offer', {
+      p_order_id: orderId,
+    });
+    if (error && !isMissingFunctionError(error)) {
+      console.warn('expireStaleDriverOffer warning:', error.message);
+    }
+  } catch (err) {
+    console.warn('expireStaleDriverOffer warning:', err);
+  }
+}
+
+export async function driverConfirmProductsAvailability(
+  orderId: string,
+  available: boolean,
+  note?: string
+): Promise<OrderWithDetails> {
+  if (!available && !note?.trim()) {
+    throw new Error('Alasan wajib diisi saat melaporkan produk tidak tersedia.');
+  }
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('driver_confirm_products_availability', {
+    p_order_id: orderId,
+    p_available: available,
+    p_note: note?.trim() || null,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi cek ketersediaan produk belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal memperbarui ketersediaan produk.');
+  }
+
+  return reloadOrderWithDetails(orderId);
+}
+
+export async function driverReportOrderIssue(
+  orderId: string,
+  category: Exclude<IssueCategory, 'no_driver' | 'driver_rejected_timeout'>,
+  description: string
+): Promise<OrderWithDetails> {
+  if (description.trim().length < 5) {
+    throw new Error('Mohon tulis keterangan kendala minimal 5 karakter.');
+  }
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('driver_report_order_issue', {
+    p_order_id: orderId,
+    p_category: category,
+    p_description: description.trim(),
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi pelaporan kendala belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal melaporkan kendala pesanan.');
+  }
+
+  return reloadOrderWithDetails(orderId);
+}
+
+export async function driverAdvanceOrderStep(
+  orderId: string,
+  nextStatus: 'heading_to_umkm' | 'checking_availability' | 'purchasing' | 'picked_up' | 'delivering' | 'completed'
+): Promise<OrderWithDetails> {
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('driver_advance_order_step', {
+    p_order_id: orderId,
+    p_next_status: nextStatus,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Alur tahap pesanan terbaru belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal memperbarui tahap pengantaran.');
+  }
+
+  return reloadOrderWithDetails(orderId);
+}
+
+function getFileExtension(file: File): string {
+  switch (file.type) {
+    case 'image/jpeg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'image/webp':
+      return 'webp';
+    case 'application/pdf':
+      return 'pdf';
+    default: {
+      const fromName = file.name.split('.').pop()?.toLowerCase();
+      return fromName && /^[a-z0-9]{2,4}$/.test(fromName) ? fromName : 'bin';
+    }
+  }
+}
+
+export async function uploadOrderDpProofAndSubmit(input: {
+  orderId: string;
+  userId: string;
+  file: File;
+  paymentMethod: DpPaymentMethod;
+  buyerNote?: string;
+}): Promise<OrderWithDetails> {
+  const validationError = validateDpProofFile(input.file);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+
+  const client = requireSupabaseClient();
+  const ext = getFileExtension(input.file);
+  const randomSuffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const objectPath = `${input.userId}/${input.orderId}-${randomSuffix}.${ext}`;
+
+  if (!isSafeDpProofPath(objectPath, input.userId)) {
+    throw new Error('Lokasi penyimpanan bukti DP tidak valid.');
+  }
+
+  const { error: uploadError } = await client.storage
+    .from(DP_PROOFS_BUCKET)
+    .upload(objectPath, input.file, {
+      contentType: input.file.type,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    if (uploadError.message.toLowerCase().includes('bucket')) {
+      throw new Error(
+        'Bucket penyimpanan bukti DP belum tersedia. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(`Gagal mengunggah bukti DP: ${uploadError.message}`);
+  }
+
+  const { error: submitError } = await client.rpc('submit_order_dp_proof', {
+    p_order_id: input.orderId,
+    p_proof_storage_path: objectPath,
+    p_proof_file_name: input.file.name.slice(0, 180),
+    p_proof_mime_type: input.file.type,
+    p_payment_method: input.paymentMethod,
+    p_buyer_note: input.buyerNote?.trim() || null,
+  });
+
+  if (submitError) {
+    // Clean up orphaned file best-effort if RPC rejected the submission
+    await client.storage.from(DP_PROOFS_BUCKET).remove([objectPath]).catch(() => undefined);
+    if (isMissingFunctionError(submitError)) {
+      throw new Error(
+        'Fungsi pengiriman bukti DP belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(submitError.message || 'Gagal menyimpan bukti pembayaran DP.');
+  }
+
+  return reloadOrderWithDetails(input.orderId);
+}
+
+export async function getDpProofSignedUrl(storagePath: string): Promise<string> {
+  if (!storagePath || storagePath.includes('..')) {
+    throw new Error('Lokasi file bukti DP tidak valid.');
+  }
+  const client = requireSupabaseClient();
+  const { data, error } = await client.storage
+    .from(DP_PROOFS_BUCKET)
+    .createSignedUrl(storagePath, 300);
+
+  if (error || !data?.signedUrl) {
+    throw new Error(error?.message || 'Gagal membuka bukti pembayaran DP.');
+  }
+  return data.signedUrl;
+}
+
+export async function verifyOrderDpAsAdmin(
+  orderId: string,
+  decision: 'verify' | 'reject',
+  note?: string
+): Promise<OrderWithDetails> {
+  if (decision === 'reject' && !note?.trim()) {
+    throw new Error('Alasan penolakan DP wajib diisi.');
+  }
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('verify_order_dp_as_admin', {
+    p_order_id: orderId,
+    p_decision: decision,
+    p_note: note?.trim() || null,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi verifikasi DP belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal memverifikasi pembayaran DP.');
+  }
+
+  return reloadOrderWithDetails(orderId);
+}
+
+export async function resolveOrderIssueAsAdmin(
+  orderId: string,
+  nextStatus:
+    | 'waiting_driver'
+    | 'awaiting_area_approval'
+    | 'driver_assigned'
+    | 'checking_availability'
+    | 'awaiting_price_confirmation'
+    | 'awaiting_dp_payment'
+    | 'cancelled',
+  note: string
+): Promise<OrderWithDetails> {
+  if (!note.trim()) {
+    throw new Error('Catatan penyelesaian kendala wajib diisi.');
+  }
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('resolve_order_issue_as_admin', {
+    p_order_id: orderId,
+    p_next_status: nextStatus,
+    p_note: note.trim(),
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi penyelesaian kendala belum aktif. Jalankan migration 011_auto_dispatch_and_dp.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal menyelesaikan kendala pesanan.');
+  }
+
+  return reloadOrderWithDetails(orderId);
+}
+
+export interface DpVerificationLogsQueryResult {
+  logsByOrderId: Record<string, OrderDpVerificationLogRow[]>;
+  tableAvailable: boolean;
+  errorMessage: string | null;
+}
+
+export async function fetchOrderDpVerificationLogs(
+  orderIds: string[]
+): Promise<DpVerificationLogsQueryResult> {
+  const client = requireSupabaseClient();
+  if (orderIds.length === 0) {
+    return { logsByOrderId: {}, tableAvailable: true, errorMessage: null };
+  }
+
+  const { data, error } = await client
+    .from('order_dp_verification_logs')
+    .select('*')
+    .in('order_id', orderIds)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    if (isMissingTableError(error)) {
+      return { logsByOrderId: {}, tableAvailable: false, errorMessage: null };
+    }
+    return {
+      logsByOrderId: {},
+      tableAvailable: true,
+      errorMessage: `Gagal memuat riwayat verifikasi DP: ${error.message}`,
+    };
+  }
+
+  const grouped: Record<string, OrderDpVerificationLogRow[]> = {};
+  for (const row of (data ?? []) as OrderDpVerificationLogRow[]) {
+    if (!grouped[row.order_id]) grouped[row.order_id] = [];
+    grouped[row.order_id].push(row);
+  }
+
+  return { logsByOrderId: grouped, tableAvailable: true, errorMessage: null };
+}
+
+export interface AdminNotificationsQueryResult {
+  notifications: AdminNotificationRow[];
+  unreadCount: number;
+  tableAvailable: boolean;
+  errorMessage: string | null;
+}
+
+export async function fetchAdminNotifications(): Promise<AdminNotificationsQueryResult> {
+  const client = requireSupabaseClient();
+  const { data, error } = await client
+    .from('admin_notifications')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(30);
+
+  if (error) {
+    if (isMissingTableError(error)) {
+      return { notifications: [], unreadCount: 0, tableAvailable: false, errorMessage: null };
+    }
+    return {
+      notifications: [],
+      unreadCount: 0,
+      tableAvailable: true,
+      errorMessage: `Gagal memuat pemberitahuan operasional: ${error.message}`,
+    };
+  }
+
+  const list = (data ?? []) as AdminNotificationRow[];
+  return {
+    notifications: list,
+    unreadCount: list.filter((n) => !n.is_read).length,
+    tableAvailable: true,
+    errorMessage: null,
+  };
+}
+
+export async function markAdminNotificationRead(notificationId: string): Promise<void> {
+  const client = requireSupabaseClient();
+  const { error } = await client
+    .from('admin_notifications')
+    .update({ is_read: true })
+    .eq('id', notificationId);
+
+  if (error && !isMissingTableError(error)) {
+    throw new Error(`Gagal menandai pemberitahuan dibaca: ${error.message}`);
+  }
+}
+
+export async function markAllAdminNotificationsRead(): Promise<void> {
+  const client = requireSupabaseClient();
+  const { error } = await client
+    .from('admin_notifications')
+    .update({ is_read: true })
+    .eq('is_read', false);
+
+  if (error && !isMissingTableError(error)) {
+    throw new Error(`Gagal menandai semua pemberitahuan dibaca: ${error.message}`);
+  }
+}
+
 

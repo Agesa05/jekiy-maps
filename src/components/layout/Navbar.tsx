@@ -15,6 +15,7 @@ export function Navbar() {
   const navLinks: Array<{ to: string; label: string }> = [
     { to: '/', label: 'Beranda' },
     { to: '/jelajah', label: 'Peta UMKM' },
+    { to: '/jastip', label: 'Jastip Custom' },
   ];
 
   if (user) {

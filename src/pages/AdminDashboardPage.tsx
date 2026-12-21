@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FileDown,
   LayoutDashboard,
+  MapPin,
   RefreshCw,
   Search,
   Settings,
@@ -46,12 +47,21 @@ import {
 import type { ModerationStatus, UserRole } from '@/src/types';
 import { DriverDepositsManagementPanel } from '@/src/components/admin/DriverDepositsManagementPanel';
 import { OrdersManagementPanel } from '@/src/components/admin/OrdersManagementPanel';
+import { ServiceAreaSettingsPanel } from '@/src/components/admin/ServiceAreaSettingsPanel';
 import { ShippingSettingsPanel } from '@/src/components/admin/ShippingSettingsPanel';
 import { Button } from '@/src/components/ui/button';
 import { Card } from '@/src/components/ui/card';
 import { Input } from '@/src/components/ui/input';
 
-type AdminTab = 'ringkasan' | 'pesanan' | 'setoran' | 'ongkir' | 'umkm' | 'pengguna' | 'laporan';
+type AdminTab =
+  | 'ringkasan'
+  | 'pesanan'
+  | 'setoran'
+  | 'ongkir'
+  | 'area'
+  | 'umkm'
+  | 'pengguna'
+  | 'laporan';
 
 interface AdminDashboardPageProps {
   initialTab?: AdminTab;
@@ -298,9 +308,10 @@ export function AdminDashboardPage({ initialTab = 'ringkasan' }: AdminDashboardP
 
   const tabs: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'ringkasan', label: 'Ringkasan', icon: LayoutDashboard },
-    { id: 'pesanan', label: 'Pesanan & Ongkir', icon: ShoppingBag },
+    { id: 'pesanan', label: 'Pesanan & Jastip', icon: ShoppingBag },
     { id: 'setoran', label: 'Setoran Driver', icon: Wallet },
     { id: 'ongkir', label: 'Pengaturan Ongkir', icon: Bike },
+    { id: 'area', label: 'Area & Jastip', icon: MapPin },
     { id: 'umkm', label: 'Pengelolaan UMKM', icon: Store },
     { id: 'pengguna', label: 'Pengelolaan Pengguna', icon: Users },
     { id: 'laporan', label: 'Pengaturan & Laporan', icon: Settings },
@@ -614,6 +625,8 @@ export function AdminDashboardPage({ initialTab = 'ringkasan' }: AdminDashboardP
             settingsResult={shippingSettings}
             onSaved={loadDashboard}
           />
+        ) : activeTab === 'area' ? (
+          <ServiceAreaSettingsPanel onUpdated={loadDashboard} />
         ) : activeTab === 'umkm' ? (
           <Card className="p-5 sm:p-6">
             <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">

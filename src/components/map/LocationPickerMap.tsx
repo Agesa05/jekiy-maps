@@ -19,7 +19,7 @@ import {
   searchPlacesInKotagajah,
   type PlaceSearchResult,
 } from '@/src/services/geocodingService';
-import type { LocationRow } from '@/src/types';
+import type { LocationRow, ServiceAreaRow } from '@/src/types';
 import { Button } from '@/src/components/ui/button';
 import { Input } from '@/src/components/ui/input';
 
@@ -39,6 +39,11 @@ interface LocationPickerMapProps {
   reverseGeocodeError: string | null;
   onPickCoordinates: (payload: PickedCoordinatesPayload) => void;
   onSelectExistingLocation: (location: LocationRow) => void;
+  instructionText?: string;
+  searchPlaceholder?: string;
+  defaultCenter?: [number, number];
+  defaultZoom?: number;
+  serviceAreas?: ServiceAreaRow[];
 }
 
 function buildExistingLocationPopup(
@@ -85,11 +90,17 @@ export function LocationPickerMap({
   reverseGeocodeError,
   onPickCoordinates,
   onSelectExistingLocation,
+  instructionText = 'Klik peta untuk menentukan lokasi jualan Anda',
+  searchPlaceholder = 'Cari nama jalan, pasar, atau kelurahan/desa...',
+  defaultCenter = PICKER_KOTAGAJAH_CENTER,
+  defaultZoom = PICKER_KOTAGAJAH_ZOOM,
+  serviceAreas = [],
 }: LocationPickerMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const pickerMarkerRef = useRef<L.Marker | null>(null);
   const existingLayerRef = useRef<L.LayerGroup | null>(null);
+  const serviceAreaLayerRef = useRef<L.LayerGroup | null>(null);
   const onPickRef = useRef(onPickCoordinates);
   const onSelectExistingRef = useRef(onSelectExistingLocation);
   const searchAbortRef = useRef<AbortController | null>(null);
@@ -110,7 +121,7 @@ export function LocationPickerMap({
     onSelectExistingRef.current = onSelectExistingLocation;
   }, [onSelectExistingLocation]);
 
-  // Initialize Leaflet map centered on Kecamatan Kotagajah
+  // Initialize Leaflet map centered on active area or fallback center
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
@@ -119,11 +130,11 @@ export function LocationPickerMap({
     const initialCenter: [number, number] =
       latitude !== null && longitude !== null
         ? [latitude, longitude]
-        : PICKER_KOTAGAJAH_CENTER;
+        : defaultCenter;
 
     const map = L.map(containerRef.current, {
       center: initialCenter,
-      zoom: latitude !== null && longitude !== null ? 16 : PICKER_KOTAGAJAH_ZOOM,
+      zoom: latitude !== null && longitude !== null ? 16 : defaultZoom,
       scrollWheelZoom: true,
       zoomControl: true,
     });
@@ -145,6 +156,9 @@ export function LocationPickerMap({
       setTileError(false);
     });
     tileLayer.addTo(map);
+
+    const serviceAreaLayer = L.layerGroup().addTo(map);
+    serviceAreaLayerRef.current = serviceAreaLayer;
 
     const existingLayer = L.layerGroup().addTo(map);
     existingLayerRef.current = existingLayer;
@@ -182,6 +196,7 @@ export function LocationPickerMap({
       mapRef.current = null;
       pickerMarkerRef.current = null;
       existingLayerRef.current = null;
+      serviceAreaLayerRef.current = null;
     };
     // Intentionally run once on mount; marker syncing handled in dedicated effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -265,9 +280,39 @@ export function LocationPickerMap({
     }
   }, [existingLocations]);
 
+  // Render configurable active service area boundaries as subtle green circles
+  useEffect(() => {
+    const layer = serviceAreaLayerRef.current;
+    if (!layer) return;
+
+    layer.clearLayers();
+    for (const area of serviceAreas) {
+      if (
+        !area.is_active ||
+        !Number.isFinite(area.center_latitude) ||
+        !Number.isFinite(area.center_longitude) ||
+        !Number.isFinite(Number(area.radius_km)) ||
+        Number(area.radius_km) <= 0
+      ) {
+        continue;
+      }
+
+      const circle = L.circle([area.center_latitude, area.center_longitude], {
+        radius: Number(area.radius_km) * 1000,
+        color: '#245C43',
+        weight: 1.5,
+        dashArray: '6, 6',
+        fillColor: '#5B8C68',
+        fillOpacity: 0.08,
+        interactive: false,
+      });
+      circle.addTo(layer);
+    }
+  }, [serviceAreas]);
+
   const handleRecenterKotagajah = () => {
     setDeviceGeoError(null);
-    mapRef.current?.flyTo(PICKER_KOTAGAJAH_CENTER, PICKER_KOTAGAJAH_ZOOM, {
+    mapRef.current?.flyTo(defaultCenter, defaultZoom, {
       duration: 0.6,
     });
   };
@@ -382,7 +427,7 @@ export function LocationPickerMap({
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#DCE5DC] bg-[#E8F0E8]/75 px-3.5 py-2.5 text-xs text-[#245C43]">
         <div className="flex items-center gap-2 font-semibold">
           <MapPin className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>Klik peta untuk menentukan lokasi jualan Anda</span>
+          <span>{instructionText}</span>
         </div>
         {isReverseGeocoding && (
           <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#245C43]">
@@ -413,7 +458,7 @@ export function LocationPickerMap({
                   void runPlaceSearch();
                 }
               }}
-              placeholder="Cari nama jalan, pasar, atau kelurahan/desa..."
+              placeholder={searchPlaceholder}
               aria-label="Cari alamat atau nama tempat di peta"
               className="h-10 pl-9 pr-8 text-xs sm:text-sm"
             />
