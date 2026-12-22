@@ -119,9 +119,12 @@ export function AdminDashboardPage({ initialTab = 'ringkasan' }: AdminDashboardP
   const [userRoleFilter, setUserRoleFilter] = useState<'all' | UserRole>('all');
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
 
-  const loadDashboard = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const loadDashboard = useCallback(async (options?: { silent?: boolean }) => {
+    const isSilent = Boolean(options?.silent);
+    if (!isSilent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const [data, settingsRes, ordersRes, availRes] = await Promise.all([
         fetchAdminDashboardSnapshot(),
@@ -149,11 +152,15 @@ export function AdminDashboardPage({ initialTab = 'ringkasan' }: AdminDashboardP
         setOrderActivityLogsResult(null);
       }
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Gagal memuat data dashboard admin.'
-      );
+      if (!isSilent) {
+        setError(
+          err instanceof Error ? err.message : 'Gagal memuat data dashboard admin.'
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!isSilent) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -161,21 +168,43 @@ export function AdminDashboardPage({ initialTab = 'ringkasan' }: AdminDashboardP
     void loadDashboard();
   }, [loadDashboard]);
 
-  // Live updates when drivers accept tasks or change delivery status
+  // Live updates when orders, assignments, activity logs, or alerts change
   useEffect(() => {
     if (!supabase) return;
+    let debounceTimer: number | undefined;
+    const scheduleSilentRefresh = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadDashboard({ silent: true });
+      }, 250);
+    };
+
     const channel = supabase
       .channel('admin-orders-live')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'orders' },
-        () => {
-          void loadDashboard();
-        }
+        scheduleSilentRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'order_assignments' },
+        scheduleSilentRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'order_activity_logs' },
+        scheduleSilentRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'admin_notifications' },
+        scheduleSilentRefresh
       )
       .subscribe();
 
     return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
       void supabase?.removeChannel(channel);
     };
   }, [loadDashboard]);
@@ -613,7 +642,7 @@ export function AdminDashboardPage({ initialTab = 'ringkasan' }: AdminDashboardP
             orderActivityLogsResult={orderActivityLogsResult}
             drivers={driversList}
             allProfiles={snapshot?.profiles ?? []}
-            onUpdated={loadDashboard}
+            onUpdated={() => loadDashboard({ silent: true })}
           />
         ) : activeTab === 'setoran' ? (
           <DriverDepositsManagementPanel

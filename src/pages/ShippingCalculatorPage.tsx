@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -12,6 +13,7 @@ import {
   MessageCircle,
   Minus,
   Plus,
+  RefreshCw,
   Route as RouteIcon,
   Save,
   Search,
@@ -29,7 +31,9 @@ import {
   type ShippingTariff,
 } from '@/src/lib/shipping';
 import { formatRupiah } from '@/src/lib/utils';
-import type { OrderWithDetails } from '@/src/types';
+import { evaluateServiceAreaForPoint } from '@/src/lib/serviceArea';
+import { fetchServiceAreas } from '@/src/services/jastipService';
+import type { OrderWithDetails, ServiceAreaRow } from '@/src/types';
 import {
   reverseGeocode,
   searchPlacesInKotagajah,
@@ -40,7 +44,9 @@ import {
 } from '@/src/services/routingService';
 import {
   createOrderDraftInSupabase,
+  dispatchOrderToNearestDriver,
   fetchShippingSettings,
+  type AutoDispatchResult,
 } from '@/src/services/shippingService';
 import {
   ShippingRouteMap,
@@ -66,6 +72,7 @@ export function ShippingCalculatorPage() {
   const [tariff, setTariff] = useState<ShippingTariff>(DEFAULT_SHIPPING_TARIFF);
   const [tariffSource, setTariffSource] = useState<'supabase' | 'default'>('default');
   const [ordersTableAvailable, setOrdersTableAvailable] = useState(false);
+  const [serviceAreas, setServiceAreas] = useState<ServiceAreaRow[]>([]);
 
   // Ordered UMKM pickup stops (by business.id)
   const [selectedUmkmIds, setSelectedUmkmIds] = useState<string[]>([]);
@@ -98,8 +105,10 @@ export function ShippingCalculatorPage() {
 
   // Save / auto-dispatch order state
   const [savingOrder, setSavingOrder] = useState(false);
+  const [retryingDispatch, setRetryingDispatch] = useState(false);
   const [savedOrderCode, setSavedOrderCode] = useState<string | null>(null);
   const [savedOrder, setSavedOrder] = useState<OrderWithDetails | null>(null);
+  const [dispatchOutcome, setDispatchOutcome] = useState<AutoDispatchResult | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const saveOrderLockRef = useRef(false);
@@ -107,11 +116,15 @@ export function ShippingCalculatorPage() {
   useEffect(() => {
     let active = true;
     void (async () => {
-      const res = await fetchShippingSettings();
+      const [res, areasRes] = await Promise.all([
+        fetchShippingSettings(),
+        fetchServiceAreas(),
+      ]);
       if (!active) return;
       setTariff(res.tariff);
       setTariffSource(res.source);
       setOrdersTableAvailable(res.tableAvailable);
+      setServiceAreas(areasRes.areas);
     })();
     return () => {
       active = false;
@@ -297,6 +310,19 @@ export function ShippingCalculatorPage() {
       tariff,
     });
   }, [routeResult, selectedStops.length, effectiveProductSubtotal, tariff]);
+
+  const activeServiceAreas = useMemo(
+    () => serviceAreas.filter((a) => a.is_active),
+    [serviceAreas]
+  );
+
+  const deliveryAreaCheck = useMemo(
+    () =>
+      activeServiceAreas.length > 0 && deliveryLat !== null && deliveryLng !== null
+        ? evaluateServiceAreaForPoint(deliveryLat, deliveryLng, activeServiceAreas)
+        : null,
+    [activeServiceAreas, deliveryLat, deliveryLng]
+  );
 
   const handlePickBuyerPoint = useCallback(async (lat: number, lng: number) => {
     setDeliveryLat(lat);
@@ -494,8 +520,35 @@ export function ShippingCalculatorPage() {
       setActionError('Pilih minimal satu Mitra UMKM JEKIY.');
       return;
     }
+    const resolvedCustomerName = customerName.trim() || user.email || 'Pelanggan JEKIY';
+    if (resolvedCustomerName.length < 2) {
+      setActionError('Nama penerima minimal 2 karakter.');
+      return;
+    }
+    if (deliveryLat === null || deliveryLng === null) {
+      setActionError(
+        'Tentukan titik pengantaran pada peta (atau tekan GPS) agar area layanan dan ongkir dapat divalidasi.'
+      );
+      return;
+    }
     if (deliveryAddress.trim().length < 5) {
       setActionError('Lengkapi alamat pengantaran (minimal 5 karakter).');
+      return;
+    }
+    if (deliveryAreaCheck && !deliveryAreaCheck.inside) {
+      setActionError(
+        `Titik pengantaran berada di luar area layanan aktif${deliveryAreaCheck.nearestArea ? ` (${deliveryAreaCheck.nearestArea.name}, radius ${deliveryAreaCheck.nearestArea.radius_km} km)` : ''}. Silakan pilih lokasi di dalam area layanan atau hubungi Admin melalui WhatsApp.`
+      );
+      return;
+    }
+    if (routeLoading) {
+      setActionError('Tunggu hingga perhitungan jarak rute dan ongkir selesai.');
+      return;
+    }
+    if (!shippingResult.ok || routeResult?.status !== 'calculated') {
+      setActionError(
+        'Ongkir belum berhasil dihitung otomatis. Pastikan titik pengantaran valid agar rute jalan dapat dihitung, atau hubungi Admin melalui WhatsApp.'
+      );
       return;
     }
     if (effectiveProductSubtotal <= 0) {
@@ -514,17 +567,10 @@ export function ShippingCalculatorPage() {
         deliveryLatitude: deliveryLat,
         deliveryLongitude: deliveryLng,
         notes,
-        routingStatus:
-          routeResult?.status === 'calculated'
-            ? 'calculated'
-            : routeResult?.status === 'missing_coordinates'
-              ? 'missing_coordinates'
-              : 'failed',
-        routingProvider: routeResult?.status === 'calculated' ? routeResult.provider : null,
-        routeDistanceKm:
-          routeResult?.status === 'calculated' ? routeResult.totalDistanceKm : null,
-        routeDurationMinutes:
-          routeResult?.status === 'calculated' ? routeResult.totalDurationMinutes : null,
+        routingStatus: 'calculated',
+        routingProvider: routeResult.provider,
+        routeDistanceKm: routeResult.totalDistanceKm,
+        routeDurationMinutes: routeResult.totalDurationMinutes,
         productSubtotal: effectiveProductSubtotal,
         stops: selectedStops.map((s, idx) => ({
           umkmId: s.business.id,
@@ -544,15 +590,84 @@ export function ShippingCalculatorPage() {
       });
       setSavedOrderCode(created.order_code);
       setSavedOrder(created);
+      setDispatchOutcome(created.autoDispatchResult);
       const statusText = ORDER_STATUS_LABELS[created.status] ?? created.status;
-      setActionFeedback(
-        `Pesanan ${created.order_code} berhasil dibuat! Status saat ini: ${statusText}. Pantau perkembangan & pembayaran DP di halaman Pelanggan.`
-      );
+      const outcome = created.autoDispatchResult;
+      if (
+        outcome.status === 'rpc_missing' ||
+        outcome.status === 'rpc_error' ||
+        outcome.status === 'skipped_legacy_status'
+      ) {
+        setActionError(
+          `Pesanan ${created.order_code} tersimpan, namun auto-dispatch driver tidak berjalan: ${outcome.errorMessage ?? 'Terjadi kesalahan saat memanggil dispatch_order_to_nearest_driver.'}`
+        );
+      } else if (outcome.status === 'offered' || created.status === 'awaiting_driver_acceptance') {
+        setActionFeedback(
+          `Pesanan ${created.order_code} berhasil dibuat dan penawaran otomatis langsung dikirim ke driver terdekat (${statusText}) tanpa menunggu konfirmasi Admin.`
+        );
+      } else if (outcome.status === 'no_driver' || created.status === 'waiting_driver') {
+        setActionFeedback(
+          `Pesanan ${created.order_code} berhasil dibuat dan masuk antrean (${statusText}). Belum ada driver online yang tersedia saat ini — Admin JEKIY telah menerima notifikasi pengecualian.`
+        );
+      } else {
+        setActionFeedback(
+          `Pesanan ${created.order_code} berhasil dibuat! Status saat ini: ${statusText}. Pantau perkembangan & pembayaran DP di halaman Pelanggan.`
+        );
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal membuat pesanan.');
     } finally {
       setSavingOrder(false);
       saveOrderLockRef.current = false;
+    }
+  };
+
+  const handleRetryAutoDispatch = async () => {
+    if (!savedOrder || retryingDispatch) return;
+    setRetryingDispatch(true);
+    setActionError(null);
+    setActionFeedback(null);
+    try {
+      const res = await dispatchOrderToNearestDriver(savedOrder.id);
+      setSavedOrder(res.order);
+      if (!res.migration011Available) {
+        const msg =
+          'Fungsi RPC dispatch_order_to_nearest_driver belum tersedia di database Supabase. Pastikan migration 011 dan 012 sudah dijalankan.';
+        setDispatchOutcome({ status: 'rpc_missing', errorMessage: msg });
+        setActionError(msg);
+      } else if (res.order.status === 'awaiting_driver_acceptance') {
+        setDispatchOutcome({
+          status: 'offered',
+          driverId: res.order.driver_id,
+          attemptCount: res.order.dispatch_attempt_count ?? 0,
+          expiresAt: res.order.dispatch_offer_expires_at ?? null,
+        });
+        setActionFeedback(
+          `Penawaran otomatis berhasil dikirim ke driver terdekat untuk ${res.order.order_code}.`
+        );
+      } else if (res.order.status === 'awaiting_admin_confirmation') {
+        const msg =
+          'Database masih mengembalikan status awaiting_admin_confirmation. Periksa trigger compute_order_shipping_fields() pada migration 011 & 012.';
+        setDispatchOutcome({ status: 'skipped_legacy_status', errorMessage: msg });
+        setActionError(msg);
+      } else {
+        setDispatchOutcome({
+          status: 'no_driver',
+          driverId: res.order.driver_id,
+          attemptCount: res.order.dispatch_attempt_count ?? 0,
+          expiresAt: null,
+        });
+        setActionFeedback(
+          `Pencarian ulang selesai untuk ${res.order.order_code}. Saat ini belum ada driver online tersedia — Admin telah diberitahu.`
+        );
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Gagal menjalankan ulang pencarian driver otomatis.';
+      setDispatchOutcome({ status: 'rpc_error', errorMessage: msg });
+      setActionError(msg);
+    } finally {
+      setRetryingDispatch(false);
     }
   };
 
@@ -899,6 +1014,19 @@ export function ShippingCalculatorPage() {
                 placeholder="Klik peta atau ketik patokan rumah / jalan lengkap"
                 className="h-10"
               />
+              {deliveryAreaCheck && (
+                <p
+                  className={
+                    deliveryAreaCheck.inside
+                      ? 'text-[11px] font-medium text-[#245C43]'
+                      : 'text-[11px] font-medium text-amber-800'
+                  }
+                >
+                  {deliveryAreaCheck.inside
+                    ? `Dalam area layanan aktif: ${deliveryAreaCheck.area?.name}`
+                    : `Di luar area layanan aktif${deliveryAreaCheck.nearestArea && deliveryAreaCheck.nearestDistanceKm !== null ? ` (~${deliveryAreaCheck.nearestDistanceKm.toFixed(2)} km dari pusat ${deliveryAreaCheck.nearestArea.name}, batas ${deliveryAreaCheck.nearestArea.radius_km} km)` : ''}.`}
+                </p>
+              )}
             </div>
 
             <div className="space-y-1">
@@ -1099,15 +1227,59 @@ export function ShippingCalculatorPage() {
                   </Button>
 
                   {savedOrder && (
-                    <div className="rounded-xl border border-[#5B8C68]/40 bg-[#E8F0E8]/70 p-3 text-xs space-y-2">
+                    <div
+                      className={
+                        dispatchOutcome &&
+                        ['rpc_missing', 'rpc_error', 'skipped_legacy_status'].includes(
+                          dispatchOutcome.status
+                        )
+                          ? 'rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs space-y-2'
+                          : 'rounded-xl border border-[#5B8C68]/40 bg-[#E8F0E8]/70 p-3 text-xs space-y-2'
+                      }
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono font-bold text-[#245C43]">
                           {savedOrder.order_code}
                         </span>
-                        <span className="font-semibold text-[#245C43]">
+                        <span className="font-semibold text-[#26352C]">
                           {ORDER_STATUS_LABELS[savedOrder.status]}
                         </span>
                       </div>
+                      {dispatchOutcome &&
+                      ['rpc_missing', 'rpc_error', 'skipped_legacy_status'].includes(
+                        dispatchOutcome.status
+                      ) ? (
+                        <div className="space-y-2 text-[11px] leading-relaxed text-amber-900">
+                          <p className="flex items-start gap-1.5 font-semibold">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Auto-dispatch gagal dijalankan otomatis</span>
+                          </p>
+                          <p>{dispatchOutcome.errorMessage}</p>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={retryingDispatch}
+                            onClick={() => void handleRetryAutoDispatch()}
+                            className="w-full border-amber-400 bg-white text-amber-900 hover:bg-amber-100"
+                          >
+                            {retryingDispatch ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>Coba Cari Driver Otomatis Lagi</span>
+                          </Button>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] leading-relaxed text-[#26352C]">
+                          {savedOrder.status === 'awaiting_driver_acceptance'
+                            ? 'Penawaran telah dikirim otomatis ke driver terdekat yang online dan tersedia — tanpa menunggu konfirmasi Admin.'
+                            : savedOrder.status === 'waiting_driver'
+                              ? 'Belum ada driver tersedia saat ini. Pesanan masuk antrean dan Admin telah menerima notifikasi.'
+                              : 'Status pesanan diperbarui secara otomatis.'}
+                        </p>
+                      )}
                       <Button asChild size="sm" className="w-full">
                         <Link to="/pelanggan">Pantau Pesanan &amp; Pembayaran DP</Link>
                       </Button>
@@ -1116,7 +1288,9 @@ export function ShippingCalculatorPage() {
                         onClick={() => {
                           setSavedOrderCode(null);
                           setSavedOrder(null);
+                          setDispatchOutcome(null);
                           setActionFeedback(null);
+                          setActionError(null);
                         }}
                         className="w-full text-center text-[11px] font-medium text-[#245C43] hover:underline cursor-pointer"
                       >

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
@@ -120,6 +120,9 @@ export function CustomerDashboardPage() {
   const [previewMime, setPreviewMime] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
 
+  // Track expired offers already escalated to avoid repeated RPC calls
+  const expiringOfferKeysRef = useRef<Set<string>>(new Set());
+
   const loadPaymentInstructions = useCallback(async () => {
     try {
       const res = await fetchCommissionSettings();
@@ -141,7 +144,8 @@ export function CustomerDashboardPage() {
     }
   }, []);
 
-  const loadOrders = useCallback(async () => {
+  const loadOrders = useCallback(async (options?: { silent?: boolean }) => {
+    const isSilent = Boolean(options?.silent);
     if (!user?.id) {
       setOrdersResult(null);
       setActivityResult(null);
@@ -149,8 +153,10 @@ export function CustomerDashboardPage() {
       setLoadingOrders(false);
       return;
     }
-    setLoadingOrders(true);
-    setOrdersError(null);
+    if (!isSilent) {
+      setLoadingOrders(true);
+      setOrdersError(null);
+    }
     try {
       const res = await fetchCustomerOrders(user.id);
       setOrdersResult(res);
@@ -182,11 +188,15 @@ export function CustomerDashboardPage() {
         setDpLogsResult(null);
       }
     } catch (err) {
-      setOrdersError(
-        err instanceof Error ? err.message : 'Gagal memuat status pesanan Anda.'
-      );
+      if (!isSilent) {
+        setOrdersError(
+          err instanceof Error ? err.message : 'Gagal memuat status pesanan Anda.'
+        );
+      }
     } finally {
-      setLoadingOrders(false);
+      if (!isSilent) {
+        setLoadingOrders(false);
+      }
     }
   }, [user?.id]);
 
@@ -195,9 +205,65 @@ export function CustomerDashboardPage() {
     void loadPaymentInstructions();
   }, [loadOrders, loadPaymentInstructions]);
 
-  // Live order & verification updates via Supabase Realtime
+  // Periodically check stale driver offers while buyer keeps tracking dashboard open
+  useEffect(() => {
+    const waitingOffers = (ordersResult?.orders ?? []).filter(
+      (o) => o.status === 'awaiting_driver_acceptance' && o.dispatch_offer_expires_at
+    );
+    const activeKeys = new Set(
+      waitingOffers.map((o) => `${o.id}:${o.dispatch_offer_expires_at}`)
+    );
+    for (const existingKey of Array.from(expiringOfferKeysRef.current)) {
+      if (!activeKeys.has(existingKey)) {
+        expiringOfferKeysRef.current.delete(existingKey);
+      }
+    }
+    if (waitingOffers.length === 0) return;
+
+    const checkExpired = async () => {
+      const now = Date.now();
+      const due = waitingOffers.filter((o) => {
+        const key = `${o.id}:${o.dispatch_offer_expires_at}`;
+        return (
+          new Date(o.dispatch_offer_expires_at!).getTime() <= now &&
+          !expiringOfferKeysRef.current.has(key)
+        );
+      });
+      if (due.length === 0) return;
+
+      for (const o of due) {
+        expiringOfferKeysRef.current.add(`${o.id}:${o.dispatch_offer_expires_at}`);
+      }
+      const results = await Promise.all(due.map((o) => expireStaleDriverOffer(o.id)));
+      if (results.some(Boolean)) {
+        await loadOrders({ silent: true });
+      } else {
+        window.setTimeout(() => {
+          for (const o of due) {
+            expiringOfferKeysRef.current.delete(`${o.id}:${o.dispatch_offer_expires_at}`);
+          }
+        }, 10000);
+      }
+    };
+
+    void checkExpired();
+    const timer = window.setInterval(() => {
+      void checkExpired();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [ordersResult?.orders, loadOrders]);
+
+  // Live order, activity log, DP verification, and Jastip item updates via Supabase Realtime
   useEffect(() => {
     if (!supabase || !user?.id) return;
+    let debounceTimer: number | undefined;
+    const scheduleRefresh = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadOrders({ silent: true });
+      }, 200);
+    };
+
     const channel = supabase
       .channel(`customer-orders-${user.id}`)
       .on(
@@ -208,9 +274,16 @@ export function CustomerDashboardPage() {
           table: 'orders',
           filter: `customer_id=eq.${user.id}`,
         },
-        () => {
-          void loadOrders();
-        }
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'order_activity_logs',
+        },
+        scheduleRefresh
       )
       .on(
         'postgres_changes',
@@ -219,9 +292,7 @@ export function CustomerDashboardPage() {
           schema: 'public',
           table: 'order_dp_verification_logs',
         },
-        () => {
-          void loadOrders();
-        }
+        scheduleRefresh
       )
       .on(
         'postgres_changes',
@@ -230,13 +301,12 @@ export function CustomerDashboardPage() {
           schema: 'public',
           table: 'custom_jastip_items',
         },
-        () => {
-          void loadOrders();
-        }
+        scheduleRefresh
       )
       .subscribe();
 
     return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
       void supabase?.removeChannel(channel);
     };
   }, [user?.id, loadOrders]);
@@ -690,7 +760,11 @@ export function CustomerDashboardPage() {
                       ) : order.status === 'waiting_driver' ? (
                         <span className="inline-flex items-center gap-1.5 font-semibold text-amber-800">
                           <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Sedang mencari driver terdekat yang tersedia</span>
+                          <span>
+                            {order.dispatch_status === 'waiting_driver'
+                              ? 'Belum ada driver tersedia — pesanan masuk antrean dan Admin telah diberitahu'
+                              : 'Sedang mencari driver terdekat yang tersedia'}
+                          </span>
                         </span>
                       ) : null}
 

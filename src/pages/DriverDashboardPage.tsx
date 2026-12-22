@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
@@ -196,15 +196,21 @@ export function DriverDashboardPage() {
   const [previewMime, setPreviewMime] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
 
-  const loadDriverData = useCallback(async () => {
+  // Track expired offers already sent to expire_stale_driver_offer so we don't spam RPC every second
+  const expiringOfferKeysRef = useRef<Set<string>>(new Set());
+
+  const loadDriverData = useCallback(async (options?: { silent?: boolean }) => {
+    const isSilent = Boolean(options?.silent);
     if (!user?.id) {
       setOrdersResult(null);
       setNotifResult(null);
       setLoading(false);
       return;
     }
-    setLoading(true);
-    setError(null);
+    if (!isSilent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const [ordersRes, notifRes, availRes] = await Promise.all([
         fetchAssignedOrdersForDriver(user.id),
@@ -220,13 +226,17 @@ export function DriverDashboardPage() {
         setAvailability(myAvail.availability_status);
       }
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Gagal memuat daftar tugas pengantaran.'
-      );
+      if (!isSilent) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat daftar tugas pengantaran.'
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!isSilent) {
+        setLoading(false);
+      }
     }
   }, [user?.id]);
 
@@ -247,25 +257,63 @@ export function DriverDashboardPage() {
     return () => window.clearInterval(timer);
   }, [ordersResult?.orders]);
 
-  // Auto-expire offers whose timer hit 0
+  // Auto-expire offers whose timer hit 0 (guarded per order+expiry timestamp)
   useEffect(() => {
-    const expiredOffers = (ordersResult?.orders ?? []).filter(
-      (o) =>
-        o.status === 'awaiting_driver_acceptance' &&
-        o.dispatch_offer_expires_at &&
-        new Date(o.dispatch_offer_expires_at).getTime() <= nowMs
-    );
+    const activeKeys = new Set<string>();
+    const expiredOffers: Array<{ orderId: string; key: string }> = [];
+
+    for (const o of ordersResult?.orders ?? []) {
+      if (o.status !== 'awaiting_driver_acceptance' || !o.dispatch_offer_expires_at) {
+        continue;
+      }
+      const key = `${o.id}:${o.dispatch_offer_expires_at}`;
+      activeKeys.add(key);
+      if (
+        new Date(o.dispatch_offer_expires_at).getTime() <= nowMs &&
+        !expiringOfferKeysRef.current.has(key)
+      ) {
+        expiringOfferKeysRef.current.add(key);
+        expiredOffers.push({ orderId: o.id, key });
+      }
+    }
+
+    // Prune keys that are no longer active
+    for (const existingKey of Array.from(expiringOfferKeysRef.current)) {
+      if (!activeKeys.has(existingKey)) {
+        expiringOfferKeysRef.current.delete(existingKey);
+      }
+    }
+
     if (expiredOffers.length === 0) return;
 
     void (async () => {
-      await Promise.all(expiredOffers.map((o) => expireStaleDriverOffer(o.id)));
-      await loadDriverData();
+      const results = await Promise.all(
+        expiredOffers.map((item) => expireStaleDriverOffer(item.orderId))
+      );
+      if (results.some(Boolean)) {
+        await loadDriverData({ silent: true });
+      } else {
+        // Allow retry after a cooldown if RPC failed transiently
+        window.setTimeout(() => {
+          for (const item of expiredOffers) {
+            expiringOfferKeysRef.current.delete(item.key);
+          }
+        }, 10000);
+      }
     })();
   }, [nowMs, ordersResult?.orders, loadDriverData]);
 
-  // Real-time updates for assigned/offered orders and notifications
+  // Real-time updates for assigned/offered orders, assignment changes, and notifications
   useEffect(() => {
     if (!supabase || !user?.id) return;
+    let debounceTimer: number | undefined;
+    const scheduleRefresh = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadDriverData({ silent: true });
+      }, 200);
+    };
+
     const channel = supabase
       .channel(`driver-live-${user.id}`)
       .on(
@@ -276,9 +324,17 @@ export function DriverDashboardPage() {
           table: 'orders',
           filter: `driver_id=eq.${user.id}`,
         },
-        () => {
-          void loadDriverData();
-        }
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'order_assignments',
+          filter: `driver_id=eq.${user.id}`,
+        },
+        scheduleRefresh
       )
       .on(
         'postgres_changes',
@@ -288,9 +344,7 @@ export function DriverDashboardPage() {
           table: 'driver_notifications',
           filter: `driver_id=eq.${user.id}`,
         },
-        () => {
-          void loadDriverData();
-        }
+        scheduleRefresh
       )
       .on(
         'postgres_changes',
@@ -299,13 +353,12 @@ export function DriverDashboardPage() {
           schema: 'public',
           table: 'custom_jastip_items',
         },
-        () => {
-          void loadDriverData();
-        }
+        scheduleRefresh
       )
       .subscribe();
 
     return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
       void supabase?.removeChannel(channel);
     };
   }, [user?.id, loadDriverData]);
@@ -415,6 +468,7 @@ export function DriverDashboardPage() {
       await loadDriverData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal merespons penawaran tugas.');
+      await loadDriverData();
     } finally {
       setBusyId(null);
     }
@@ -893,7 +947,9 @@ export function DriverDashboardPage() {
                       </span>
                       {secondsLeft !== null && (
                         <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900 tabular-nums">
-                          Sisa waktu: {secondsLeft} dtk
+                          {secondsLeft > 0
+                            ? `Sisa waktu: ${secondsLeft} dtk`
+                            : 'Waktu habis · mengalihkan...'}
                         </span>
                       )}
                     </div>
@@ -1024,17 +1080,17 @@ export function DriverDashboardPage() {
                     <Button
                       type="button"
                       size="sm"
-                      disabled={busyId === offer.id}
+                      disabled={busyId === offer.id || secondsLeft === 0}
                       onClick={() => void handleRespondOffer(offer, 'accept')}
                     >
                       <ThumbsUp className="h-4 w-4" aria-hidden="true" />
-                      <span>Terima Tugas</span>
+                      <span>{secondsLeft === 0 ? 'Waktu Habis' : 'Terima Tugas'}</span>
                     </Button>
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      disabled={busyId === offer.id}
+                      disabled={busyId === offer.id || secondsLeft === 0}
                       onClick={() => setRejectingOrderId(offer.id)}
                     >
                       <ThumbsDown className="h-4 w-4" aria-hidden="true" />

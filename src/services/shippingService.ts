@@ -222,6 +222,26 @@ export interface CreateOrderDraftInput {
   }>;
 }
 
+export type AutoDispatchOutcomeStatus =
+  | 'offered'
+  | 'already_accepted'
+  | 'no_driver'
+  | 'rpc_missing'
+  | 'rpc_error'
+  | 'skipped_legacy_status';
+
+export interface AutoDispatchResult {
+  status: AutoDispatchOutcomeStatus;
+  errorMessage?: string;
+  driverId?: string | null;
+  attemptCount?: number;
+  expiresAt?: string | null;
+}
+
+export type CreatedOrderWithDispatch = OrderWithDetails & {
+  autoDispatchResult: AutoDispatchResult;
+};
+
 export interface OrdersQueryResult {
   orders: OrderWithDetails[];
   tableAvailable: boolean;
@@ -303,7 +323,7 @@ function normalizeOrders(raw: unknown): OrderWithDetails[] {
  */
 export async function createOrderDraftInSupabase(
   input: CreateOrderDraftInput
-): Promise<OrderWithDetails> {
+): Promise<CreatedOrderWithDispatch> {
   if (input.stops.length === 0) {
     throw new Error('Pilih minimal satu Mitra UMKM JEKIY.');
   }
@@ -331,6 +351,9 @@ export async function createOrderDraftInSupabase(
       route_duration_minutes: input.routeDurationMinutes,
       total_umkm: input.stops.length,
       product_subtotal: Math.max(0, Math.round(input.productSubtotal)),
+      // Explicitly request auto-dispatch intake so even Admin test checkouts do not fall back
+      // to the legacy column DEFAULT 'awaiting_admin_confirmation' from migration 006.
+      status: 'waiting_driver',
     })
     .select('*')
     .single();
@@ -339,6 +362,14 @@ export async function createOrderDraftInSupabase(
     if (isMissingTableError(orderError)) {
       throw new Error(
         'Tabel pesanan belum tersedia di Supabase. Jalankan migration 006_shipping_and_orders.sql terlebih dahulu.'
+      );
+    }
+    if (
+      orderError.code === '23514' &&
+      (orderError.message ?? '').toLowerCase().includes('status')
+    ) {
+      throw new Error(
+        'Skema status pesanan di database belum mendukung auto-dispatch (waiting_driver). Pastikan migration 011_auto_dispatch_and_dp.sql dan 012_jastip_custom_and_service_areas.sql sudah diterapkan.'
       );
     }
     throw new Error(`Gagal menyimpan draf pesanan: ${orderError.message}`);
@@ -376,30 +407,101 @@ export async function createOrderDraftInSupabase(
     }
   }
 
-  // Trigger automatic nearest-driver dispatch immediately (best-effort if migration 011 isn't applied yet)
+  // Trigger automatic nearest-driver dispatch immediately and surface exact outcome/errors
+  let dispatchErrorStatus: 'rpc_missing' | 'rpc_error' | null = null;
+  let dispatchErrorMessage: string | undefined;
+
   try {
     const { error: dispatchErr } = await client.rpc('dispatch_order_to_nearest_driver', {
       p_order_id: orderId,
       p_offer_timeout_seconds: null,
     });
-    if (dispatchErr && !isMissingFunctionError(dispatchErr)) {
-      console.warn('Auto-dispatch warning:', dispatchErr.message);
+    if (dispatchErr) {
+      if (isMissingFunctionError(dispatchErr)) {
+        dispatchErrorStatus = 'rpc_missing';
+        dispatchErrorMessage =
+          'Fungsi RPC dispatch_order_to_nearest_driver belum tersedia di database Supabase. Pastikan migration 011 dan 012 sudah dijalankan.';
+      } else {
+        dispatchErrorStatus = 'rpc_error';
+        dispatchErrorMessage =
+          dispatchErr.message || 'Gagal menjalankan pencarian driver otomatis.';
+      }
     }
   } catch (dispatchErr) {
-    console.warn('Auto-dispatch warning:', dispatchErr);
+    dispatchErrorStatus = 'rpc_error';
+    dispatchErrorMessage =
+      dispatchErr instanceof Error
+        ? dispatchErr.message
+        : 'Gagal menghubungi fungsi pencarian driver otomatis.';
   }
 
-  const { data: fullOrder, error: reloadError } = await client
+  let { data: fullOrder, error: reloadError } = await client
     .from('orders')
     .select(ORDER_WITH_DETAILS_SELECT)
     .eq('id', orderId)
     .single();
 
+  if (reloadError && isMissingCustomJastipRelationError(reloadError)) {
+    const retry = await client
+      .from('orders')
+      .select(ORDER_WITH_DETAILS_SELECT_BASE)
+      .eq('id', orderId)
+      .single();
+    fullOrder = retry.data as typeof fullOrder;
+    reloadError = retry.error;
+  }
+
   if (reloadError) {
     throw new Error(`Pesanan tersimpan, namun gagal memuat rincian: ${reloadError.message}`);
   }
 
-  return normalizeOrders([fullOrder])[0];
+  const normalized = normalizeOrders([fullOrder])[0];
+  let autoDispatchResult: AutoDispatchResult;
+
+  if (dispatchErrorStatus) {
+    autoDispatchResult = {
+      status: dispatchErrorStatus,
+      errorMessage: dispatchErrorMessage,
+      driverId: normalized.driver_id,
+      attemptCount: normalized.dispatch_attempt_count ?? 0,
+      expiresAt: normalized.dispatch_offer_expires_at ?? null,
+    };
+  } else if (normalized.status === 'awaiting_admin_confirmation') {
+    autoDispatchResult = {
+      status: 'skipped_legacy_status',
+      errorMessage:
+        'Database masih mengembalikan status awaiting_admin_confirmation. Periksa trigger compute_order_shipping_fields() pada migration 011 & 012.',
+      driverId: normalized.driver_id,
+      attemptCount: normalized.dispatch_attempt_count ?? 0,
+      expiresAt: normalized.dispatch_offer_expires_at ?? null,
+    };
+  } else if (normalized.status === 'awaiting_driver_acceptance') {
+    autoDispatchResult = {
+      status: 'offered',
+      driverId: normalized.driver_id,
+      attemptCount: normalized.dispatch_attempt_count ?? 0,
+      expiresAt: normalized.dispatch_offer_expires_at ?? null,
+    };
+  } else if (normalized.driver_id && normalized.driver_accepted_at) {
+    autoDispatchResult = {
+      status: 'already_accepted',
+      driverId: normalized.driver_id,
+      attemptCount: normalized.dispatch_attempt_count ?? 0,
+      expiresAt: null,
+    };
+  } else {
+    autoDispatchResult = {
+      status: 'no_driver',
+      driverId: normalized.driver_id,
+      attemptCount: normalized.dispatch_attempt_count ?? 0,
+      expiresAt: null,
+    };
+  }
+
+  return {
+    ...normalized,
+    autoDispatchResult,
+  };
 }
 
 export async function fetchAllOrdersForAdmin(): Promise<OrdersQueryResult> {
@@ -585,6 +687,8 @@ export async function confirmOrderShippingAsAdmin(
     driverId?: string | null;
     markWhatsAppOpened?: boolean;
     nextWhatsAppSendCount?: number;
+    /** When true, preserves current auto-dispatch / fulfillment status instead of forcing 'confirmed'. */
+    preserveStatus?: boolean;
   }
 ): Promise<ConfirmOrderShippingResult> {
   if (!Number.isFinite(input.routeDistanceKm) || input.routeDistanceKm < 0) {
@@ -600,10 +704,12 @@ export async function confirmOrderShippingAsAdmin(
     routing_status: 'calculated',
     product_subtotal: Math.max(0, Math.round(input.productSubtotal)),
     shipping_confirmed: true,
-    status: 'confirmed',
     payment_status: input.paymentStatus,
     settlement_status: input.settlementStatus,
   };
+  if (!input.preserveStatus) {
+    basePayload.status = 'confirmed';
+  }
   if (input.driverId !== undefined) {
     basePayload.driver_id = input.driverId;
   }
@@ -1316,17 +1422,22 @@ export async function respondToDriverOffer(
   return reloadOrderWithDetails(orderId);
 }
 
-export async function expireStaleDriverOffer(orderId: string): Promise<void> {
+export async function expireStaleDriverOffer(orderId: string): Promise<boolean> {
   try {
     const client = requireSupabaseClient();
     const { error } = await client.rpc('expire_stale_driver_offer', {
       p_order_id: orderId,
     });
-    if (error && !isMissingFunctionError(error)) {
-      console.warn('expireStaleDriverOffer warning:', error.message);
+    if (error) {
+      if (!isMissingFunctionError(error)) {
+        console.warn('expireStaleDriverOffer warning:', error.message);
+      }
+      return false;
     }
+    return true;
   } catch (err) {
     console.warn('expireStaleDriverOffer warning:', err);
+    return false;
   }
 }
 

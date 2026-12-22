@@ -309,6 +309,7 @@ export function isExceptionOrder(order: {
     order.status === 'issue_reported' ||
     order.status === 'waiting_driver' ||
     order.status === 'awaiting_area_approval' ||
+    order.status === 'awaiting_admin_confirmation' ||
     order.status === 'dp_pending_verification' ||
     order.dp_status === 'pending_verification' ||
     order.service_area_review_status === 'pending' ||

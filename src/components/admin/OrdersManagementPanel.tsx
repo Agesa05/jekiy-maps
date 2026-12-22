@@ -285,10 +285,34 @@ function OrderEditorCard({
   // Synchronous mutex to prevent duplicate requests from rapid double-clicks
   const actionLockRef = useRef(false);
 
+  // Keep form fields synced when Supabase Realtime updates the order (e.g., driver accepts/rejects/advances)
+  useEffect(() => {
+    setDistanceInput(order.route_distance_km !== null ? String(order.route_distance_km) : '');
+    setSubtotalInput(String(order.product_subtotal ?? 0));
+    setDriverId(order.driver_id ?? '');
+    setStatus(order.status);
+    setPaymentStatus(order.payment_status);
+    setSettlementStatus(order.settlement_status);
+  }, [
+    order.updated_at,
+    order.route_distance_km,
+    order.product_subtotal,
+    order.driver_id,
+    order.status,
+    order.payment_status,
+    order.settlement_status,
+  ]);
+
   const orderType: OrderType = order.order_type ?? 'regular';
   const isJastip = orderType === 'custom_jastip';
   const isOrderConfirmed = isOrderConfirmedStatus(order);
+  const isLegacyAwaitingAdmin = order.status === 'awaiting_admin_confirmation';
   const isOrderFinished = order.status === 'completed' || order.status === 'cancelled';
+  const needsFallbackDispatch =
+    isLegacyAwaitingAdmin ||
+    order.status === 'issue_reported' ||
+    order.status === 'awaiting_area_approval' ||
+    (order.status === 'waiting_driver' && order.dispatch_status === 'waiting_driver');
 
   const authoritativeSubtotal = getAuthoritativeProductSubtotal(order);
   const hasConfirmedActualPrice = isJastip
@@ -521,6 +545,7 @@ function OrderEditorCard({
           settlementStatus,
           markWhatsAppOpened: canOpenWa,
           nextWhatsAppSendCount: canOpenWa ? nextSendCount : undefined,
+          preserveStatus: !isLegacyAwaitingAdmin,
         }
       );
 
@@ -1026,6 +1051,92 @@ function OrderEditorCard({
           )}
         </div>
       </div>
+
+      {/* Legacy awaiting_admin_confirmation alert (should not happen under auto-dispatch) */}
+      {isLegacyAwaitingAdmin && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-amber-400 bg-amber-50 p-3.5 text-xs text-amber-950">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <div>
+              <p className="font-bold">
+                Pesanan Tertahan di Status Legacy (Menunggu Konfirmasi Admin)
+              </p>
+              <p className="mt-0.5 text-[11px] leading-relaxed">
+                Pesanan reguler seharusnya langsung masuk auto-dispatch tanpa konfirmasi Admin. Klik tombol di kanan untuk langsung menjalankan pencarian driver terdekat, dan pastikan migration 011 &amp; 012 aktif di Supabase.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            disabled={redispatching}
+            onClick={() => void handleAutoRedispatch()}
+          >
+            {redispatching ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>Jalankan Auto-Dispatch Sekarang</span>
+          </Button>
+        </div>
+      )}
+
+      {/* Passive status banner while auto-dispatch is actively offering to nearest driver */}
+      {order.status === 'awaiting_driver_acceptance' && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/80 p-3 text-xs text-sky-900">
+          <div className="flex items-start gap-2">
+            <Clock className="mt-0.5 h-4 w-4 shrink-0 text-sky-700" aria-hidden="true" />
+            <div>
+              <p className="font-bold">
+                Sedang Ditawarkan Otomatis ke Driver Terdekat
+              </p>
+              <p className="mt-0.5 text-[11px]">
+                Admin tidak perlu mengonfirmasi atau menugaskan manual. Jika driver menolak atau melewati batas waktu, sistem otomatis menawarkan ke driver berikutnya.
+              </p>
+            </div>
+          </div>
+          {order.dispatch_offer_expires_at && (
+            <span className="text-[11px] font-semibold tabular-nums text-sky-800">
+              Batas respons: {new Date(order.dispatch_offer_expires_at).toLocaleTimeString('id-ID')}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* No-driver queue banner */}
+      {order.status === 'waiting_driver' && order.dispatch_status === 'waiting_driver' && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/70 p-3.5 text-xs text-amber-900">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div>
+              <p className="font-bold">Belum Ada Driver Tersedia — Pesanan Masuk Antrean</p>
+              <p className="mt-0.5 text-[11px]">
+                Sistem telah mencoba mencari driver otomatis
+                {(order.dispatch_attempt_count ?? 0) > 0
+                  ? ` (${order.dispatch_attempt_count} percobaan)`
+                  : ''}{' '}
+                namun belum ada yang online &amp; tersedia. Coba cari ulang otomatis atau tugaskan driver manual sebagai cadangan.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={redispatching}
+            onClick={() => void handleAutoRedispatch()}
+            className="border-amber-400 bg-white text-amber-900 hover:bg-amber-100"
+          >
+            {redispatching ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>Cari Driver Otomatis</span>
+          </Button>
+        </div>
+      )}
 
       {/* Out-of-Area Jastip Service Area Review Controls */}
       {isJastip && order.status === 'awaiting_area_approval' && (
@@ -1845,11 +1956,13 @@ function OrderEditorCard({
         </div>
       </div>
 
-      {/* Primary Verification & Confirmation Buttons */}
+      {/* Verification & Optional Shipping Update Buttons */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
         <span className="inline-flex items-center gap-1.5 text-[11px] text-[#788278]">
           <ShieldCheck className="h-3.5 w-3.5 text-[#5B8C68]" aria-hidden="true" />
-          Tombol hanya memperbarui pesanan ini (tidak membuat pesanan ganda).
+          {isLegacyAwaitingAdmin
+            ? 'Pesanan legacy: konfirmasi ongkir hanya untuk data lama sebelum auto-dispatch aktif.'
+            : 'Auto-dispatch berjalan otomatis tanpa perlu konfirmasi ongkir Admin. Tombol ini hanya untuk koreksi opsional.'}
         </span>
         <div className="flex flex-wrap gap-2.5">
           <Button
@@ -1863,6 +1976,7 @@ function OrderEditorCard({
           </Button>
           <Button
             type="button"
+            variant={isLegacyAwaitingAdmin ? 'default' : 'outline'}
             size="sm"
             disabled={saving || assigningDriver || waBusy}
             onClick={() => void handleConfirmShipping()}
@@ -1870,17 +1984,41 @@ function OrderEditorCard({
             <Truck className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
               {saving
-                ? 'Menyimpan Konfirmasi...'
-                : isOrderConfirmed
-                  ? 'Perbarui & Konfirmasi Ongkir Final'
-                  : 'Konfirmasi Ongkir Final'}
+                ? 'Menyimpan...'
+                : isLegacyAwaitingAdmin
+                  ? 'Konfirmasi Ongkir Final (Legacy)'
+                  : 'Perbarui Jarak/Ongkir (Opsional)'}
             </span>
           </Button>
         </div>
       </div>
 
-      {/* Driver Assignment & Manual Override Section — always visible for operational control */}
-      <div className="mt-5 space-y-4 rounded-xl border border-[#DCE5DC] bg-[#E8F0E8]/50 p-4">
+      {/* Driver Assignment & Manual Override Section — Fallback ONLY for exception handling */}
+      <details
+        open={needsFallbackDispatch}
+        className={cn(
+          'mt-5 rounded-xl border p-4',
+          needsFallbackDispatch
+            ? 'border-amber-300 bg-amber-50/40'
+            : 'border-[#DCE5DC] bg-[#E8F0E8]/40'
+        )}
+      >
+        <summary className="cursor-pointer list-none flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#26352C]">
+          <span className="inline-flex items-center gap-1.5">
+            <UserCheck className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
+            <span>Cadangan Pengecualian: Cari Ulang / Tugaskan Driver Manual</span>
+          </span>
+          <span className="text-[11px] font-medium text-[#788278]">
+            {needsFallbackDispatch
+              ? 'Dibuka otomatis karena perlu penanganan'
+              : 'Opsional (tidak perlu untuk alur normal)'}
+          </span>
+        </summary>
+
+        <div className="mt-4 space-y-4">
+        <p className="text-[11px] leading-relaxed text-[#788278]">
+          Gunakan kontrol di bawah ini <strong className="text-[#26352C]">hanya untuk pengecualian</strong> (tidak ada driver tersedia, semua driver menolak, atau perlu penggantian darurat). Pesanan reguler normal sudah diproses otomatis oleh sistem.
+        </p>
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div className="grid flex-1 gap-3 sm:grid-cols-2">
             <div>
@@ -1942,6 +2080,7 @@ function OrderEditorCard({
             <Button
               type="button"
               size="sm"
+              variant="outline"
               disabled={assigningDriver || saving || driverWaBusy || isOrderFinished}
               onClick={() => void handleAssignDriver()}
             >
@@ -2091,6 +2230,7 @@ function OrderEditorCard({
             </div>
           )}
         </div>
+      </details>
 
       {/* Unified Order Activity Timeline */}
       <div className="mt-4 rounded-xl border border-[#DCE5DC] bg-white p-4 text-xs">
@@ -2140,6 +2280,11 @@ function OrderEditorCard({
 
 type OrderFilterTab =
   | 'all'
+  | 'new_orders'
+  | 'offered'
+  | 'accepted'
+  | 'no_driver'
+  | 'issues'
   | 'exceptions'
   | 'area_approval'
   | 'dp_pending'
@@ -2288,9 +2433,28 @@ export function OrdersManagementPanel({
     return allOrders.filter((o) => (o.order_type ?? 'regular') === serviceFilter);
   }, [allOrders, serviceFilter]);
 
+  const isNewSearchingOrder = (o: OrderWithDetails) =>
+    o.status === 'waiting_driver' && o.dispatch_status === 'searching';
+  const isOfferedOrder = (o: OrderWithDetails) =>
+    o.status === 'awaiting_driver_acceptance';
+  const isDriverAcceptedOrder = (o: OrderWithDetails) =>
+    !['completed', 'cancelled', 'issue_reported', 'awaiting_driver_acceptance', 'waiting_driver', 'awaiting_area_approval', 'awaiting_admin_confirmation'].includes(o.status) &&
+    Boolean(o.driver_id);
+  const isNoDriverOrder = (o: OrderWithDetails) =>
+    o.status === 'waiting_driver' && o.dispatch_status !== 'searching';
+  const isProblemOrder = (o: OrderWithDetails) =>
+    o.status === 'issue_reported' ||
+    o.status === 'awaiting_area_approval' ||
+    o.status === 'awaiting_admin_confirmation';
+
   const counts = useMemo(
     () => ({
       all: serviceScopedOrders.length,
+      new_orders: serviceScopedOrders.filter(isNewSearchingOrder).length,
+      offered: serviceScopedOrders.filter(isOfferedOrder).length,
+      accepted: serviceScopedOrders.filter(isDriverAcceptedOrder).length,
+      no_driver: serviceScopedOrders.filter(isNoDriverOrder).length,
+      issues: serviceScopedOrders.filter(isProblemOrder).length,
       exceptions: serviceScopedOrders.filter((o) => isExceptionOrder(o)).length,
       area_approval: serviceScopedOrders.filter(
         (o) => o.status === 'awaiting_area_approval'
@@ -2312,6 +2476,16 @@ export function OrdersManagementPanel({
 
   const filteredOrders = useMemo(() => {
     switch (filterTab) {
+      case 'new_orders':
+        return serviceScopedOrders.filter(isNewSearchingOrder);
+      case 'offered':
+        return serviceScopedOrders.filter(isOfferedOrder);
+      case 'accepted':
+        return serviceScopedOrders.filter(isDriverAcceptedOrder);
+      case 'no_driver':
+        return serviceScopedOrders.filter(isNoDriverOrder);
+      case 'issues':
+        return serviceScopedOrders.filter(isProblemOrder);
       case 'exceptions':
         return serviceScopedOrders.filter((o) => isExceptionOrder(o));
       case 'area_approval':
@@ -2460,15 +2634,87 @@ export function OrdersManagementPanel({
         ))}
       </div>
 
+      {/* 5-State Realtime Auto-Dispatch Monitoring Strip */}
+      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        {(
+          [
+            {
+              key: 'new_orders',
+              label: 'Pesanan Baru',
+              count: counts.new_orders,
+              hint: 'Mulai pencarian otomatis',
+              activeCls: 'border-[#245C43] bg-[#E8F0E8]',
+            },
+            {
+              key: 'offered',
+              label: 'Sedang Ditawarkan',
+              count: counts.offered,
+              hint: 'Menunggu respons driver',
+              activeCls: 'border-sky-400 bg-sky-50',
+            },
+            {
+              key: 'accepted',
+              label: 'Driver Sudah Menerima',
+              count: counts.accepted,
+              hint: 'Dalam proses pemenuhan',
+              activeCls: 'border-[#5B8C68] bg-[#E8F0E8]/70',
+            },
+            {
+              key: 'no_driver',
+              label: 'Tidak Ada Driver',
+              count: counts.no_driver,
+              hint: 'Antrean pengecualian',
+              activeCls: 'border-amber-400 bg-amber-50',
+            },
+            {
+              key: 'issues',
+              label: 'Pesanan Bermasalah',
+              count: counts.issues,
+              hint: 'Kendala / luar area / legacy',
+              activeCls: 'border-red-300 bg-red-50',
+            },
+          ] as Array<{
+            key: OrderFilterTab;
+            label: string;
+            count: number;
+            hint: string;
+            activeCls: string;
+          }>
+        ).map((card) => (
+          <button
+            key={card.key}
+            type="button"
+            onClick={() =>
+              setFilterTab((prev) => (prev === card.key ? 'all' : card.key))
+            }
+            className={cn(
+              'rounded-xl border p-3 text-left transition-colors cursor-pointer',
+              filterTab === card.key
+                ? card.activeCls
+                : 'border-[#DCE5DC] bg-white hover:bg-[#F8F5EC]'
+            )}
+          >
+            <p className="text-[11px] font-semibold text-[#788278]">{card.label}</p>
+            <p className="mt-0.5 font-display text-2xl font-extrabold text-[#26352C] tabular-nums">
+              {card.count}
+            </p>
+            <p className="text-[10px] text-[#788278]">{card.hint}</p>
+          </button>
+        ))}
+      </div>
+
       {/* Filter Tabs */}
       <div className="flex flex-wrap gap-1.5">
         {(
           [
             { key: 'all', label: `Semua (${counts.all})` },
             { key: 'exceptions', label: `Perlu Penanganan (${counts.exceptions})` },
+            { key: 'offered', label: `Ditawarkan (${counts.offered})` },
+            { key: 'accepted', label: `Diterima Driver (${counts.accepted})` },
+            { key: 'no_driver', label: `Tidak Ada Driver (${counts.no_driver})` },
+            { key: 'issues', label: `Bermasalah (${counts.issues})` },
             { key: 'area_approval', label: `Persetujuan Area (${counts.area_approval})` },
             { key: 'dp_pending', label: `Verifikasi DP (${counts.dp_pending})` },
-            { key: 'waiting_driver', label: `Menunggu Driver (${counts.waiting_driver})` },
             { key: 'active', label: `Aktif (${counts.active})` },
             { key: 'completed', label: `Selesai (${counts.completed})` },
             { key: 'cancelled', label: `Dibatalkan (${counts.cancelled})` },
