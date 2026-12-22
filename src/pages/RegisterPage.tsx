@@ -11,6 +11,7 @@ import type { SelfAssignableRole } from '@/src/types';
 import { Button } from '@/src/components/ui/button';
 import { Card } from '@/src/components/ui/card';
 import { Input } from '@/src/components/ui/input';
+import { PasswordInput } from '@/src/components/ui/password-input';
 import { cn } from '@/src/lib/utils';
 
 export function RegisterPage() {
@@ -289,9 +290,8 @@ export function RegisterPage() {
             <label htmlFor="reg-password" className="block text-xs font-semibold text-[#26352C]">
               Kata Sandi
             </label>
-            <Input
+            <PasswordInput
               id="reg-password"
-              type="password"
               autoComplete="new-password"
               required
               value={password}

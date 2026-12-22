@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   AlertCircle,
@@ -7,19 +7,23 @@ import {
   LocateFixed,
   MapPin,
   Search,
+  Store,
   X,
 } from 'lucide-react';
 import {
+  createCustomPickupMarkerIcon,
+  createJastipUmkmMarkerIcon,
   createPickerMarkerIcon,
   ensureLeafletAssetsConfigured,
 } from '@/src/lib/leaflet';
+import { getOperatingStatus, getWibTimeParts } from '@/src/lib/schedule';
 import {
   PICKER_KOTAGAJAH_CENTER,
   PICKER_KOTAGAJAH_ZOOM,
   searchPlacesInKotagajah,
   type PlaceSearchResult,
 } from '@/src/services/geocodingService';
-import type { LocationRow, ServiceAreaRow } from '@/src/types';
+import type { LocationRow, ServiceAreaRow, UmkmWithLocation } from '@/src/types';
 import { Button } from '@/src/components/ui/button';
 import { Input } from '@/src/components/ui/input';
 
@@ -44,6 +48,69 @@ interface LocationPickerMapProps {
   defaultCenter?: [number, number];
   defaultZoom?: number;
   serviceAreas?: ServiceAreaRow[];
+  /** Registered active UMKM items to display as selectable markers */
+  umkmItems?: UmkmWithLocation[];
+  selectedUmkmId?: string | null;
+  onSelectUmkm?: (item: UmkmWithLocation) => void;
+  umkmLoading?: boolean;
+  umkmError?: string | null;
+  onRetryUmkmLoad?: () => void;
+  /** Visual variant for the user-selected coordinate pin */
+  customMarkerVariant?: 'default' | 'custom_pickup';
+  /** Show legend distinguishing registered UMKM markers from the custom chosen pin */
+  showUmkmLegend?: boolean;
+  /** Custom height class override for responsive sizing */
+  heightClassName?: string;
+}
+
+interface UmkmCoordGroup {
+  key: string;
+  latitude: number;
+  longitude: number;
+  locationLabel: string;
+  address: string;
+  items: UmkmWithLocation[];
+}
+
+function isValidLatLng(lat: unknown, lng: unknown): lat is number {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
+function groupUmkmByCoordinates(items: UmkmWithLocation[]): UmkmCoordGroup[] {
+  const groups = new Map<string, UmkmCoordGroup>();
+
+  for (const item of items) {
+    const lat = Number(item.location?.latitude);
+    const lng = Number(item.location?.longitude);
+    if (!isValidLatLng(lat, lng)) continue;
+
+    // Group by rounded coordinate (~1.1 m precision) so co-located UMKM never overlap
+    const key = `${lat.toFixed(5)},${lng.toFixed(5)}`;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      groups.set(key, {
+        key,
+        latitude: lat,
+        longitude: lng,
+        locationLabel: item.location.label || item.business.name,
+        address: item.location.address || '',
+        items: [item],
+      });
+    }
+  }
+
+  return Array.from(groups.values());
 }
 
 function buildExistingLocationPopup(
@@ -82,6 +149,146 @@ function buildExistingLocationPopup(
   return wrap;
 }
 
+function buildUmkmGroupPopup(
+  group: UmkmCoordGroup,
+  selectedUmkmId: string | null | undefined,
+  onSelect: (item: UmkmWithLocation) => void
+): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'p-3 text-[#26352C] bg-white space-y-2';
+  const wibTime = getWibTimeParts();
+
+  if (group.items.length > 1) {
+    const header = document.createElement('div');
+    header.className = 'border-b border-[#DCE5DC] pb-2';
+
+    const title = document.createElement('p');
+    title.className = 'text-xs font-bold text-[#245C43]';
+    title.textContent = `${group.items.length} UMKM di Lokasi Ini`;
+    header.appendChild(title);
+
+    if (group.address || group.locationLabel) {
+      const locText = document.createElement('p');
+      locText.className = 'mt-0.5 text-[11px] text-[#788278] leading-snug';
+      locText.textContent = group.address || group.locationLabel;
+      header.appendChild(locText);
+    }
+
+    const hint = document.createElement('p');
+    hint.className = 'mt-1 text-[10px] text-[#5B8C68] font-medium';
+    hint.textContent = 'Pilih salah satu UMKM sebagai titik pembelian:';
+    header.appendChild(hint);
+
+    wrap.appendChild(header);
+
+    const list = document.createElement('div');
+    list.className = 'max-h-56 space-y-2 overflow-y-auto pr-0.5';
+
+    for (const item of group.items) {
+      const op = getOperatingStatus(item.business.weeklySchedule, wibTime);
+      const isSelected = selectedUmkmId === item.business.id;
+
+      const card = document.createElement('div');
+      card.className = isSelected
+        ? 'rounded-lg border border-[#245C43] bg-[#E8F0E8]/70 p-2.5 space-y-1'
+        : 'rounded-lg border border-[#DCE5DC] bg-[#F8F5EC] p-2.5 space-y-1';
+
+      const nameEl = document.createElement('p');
+      nameEl.className = 'text-xs font-bold text-[#26352C] leading-snug';
+      nameEl.textContent = item.business.name;
+      card.appendChild(nameEl);
+
+      if (item.business.category) {
+        const catEl = document.createElement('p');
+        catEl.className = 'text-[10px] font-semibold text-[#5B8C68]';
+        catEl.textContent = item.business.category;
+        card.appendChild(catEl);
+      }
+
+      if (item.location.address) {
+        const addrEl = document.createElement('p');
+        addrEl.className = 'text-[10px] text-[#788278] leading-snug';
+        addrEl.textContent = item.location.address;
+        card.appendChild(addrEl);
+      }
+
+      const hoursRow = document.createElement('p');
+      hoursRow.className =
+        op.state === 'open'
+          ? 'text-[10px] font-semibold text-[#245C43]'
+          : op.state === 'not_yet_open'
+            ? 'text-[10px] font-semibold text-[#8F5B00]'
+            : 'text-[10px] text-[#788278]';
+      hoursRow.textContent = `${op.label}${op.todayHours ? ` · ${op.todayHours}` : ''}`;
+      card.appendChild(hoursRow);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className =
+        'mt-1 w-full rounded-lg bg-[#245C43] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D4B36] transition-colors cursor-pointer';
+      btn.textContent = isSelected ? 'UMKM Terpilih' : 'Jadikan Lokasi Jastip';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onSelect(item);
+      });
+      card.appendChild(btn);
+
+      list.appendChild(card);
+    }
+
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  const single = group.items[0];
+  if (!single) return wrap;
+
+  const op = getOperatingStatus(single.business.weeklySchedule, wibTime);
+  const isSelected = selectedUmkmId === single.business.id;
+
+  const badge = document.createElement('p');
+  badge.className = 'text-[10px] font-bold uppercase tracking-wide text-[#5B8C68]';
+  badge.textContent = single.business.category
+    ? `UMKM Terdaftar · ${single.business.category}`
+    : 'UMKM Terdaftar';
+  wrap.appendChild(badge);
+
+  const nameEl = document.createElement('p');
+  nameEl.className = 'text-sm font-bold text-[#26352C] leading-snug';
+  nameEl.textContent = single.business.name;
+  wrap.appendChild(nameEl);
+
+  const hoursEl = document.createElement('p');
+  hoursEl.className =
+    op.state === 'open'
+      ? 'text-[11px] font-semibold text-[#245C43]'
+      : op.state === 'not_yet_open'
+        ? 'text-[11px] font-semibold text-[#8F5B00]'
+        : 'text-[11px] font-medium text-[#788278]';
+  hoursEl.textContent = `${op.label}${op.todayHours ? ` · ${op.todayHours}` : ''}`;
+  wrap.appendChild(hoursEl);
+
+  if (single.location.address) {
+    const addrEl = document.createElement('p');
+    addrEl.className = 'text-[11px] text-[#788278] leading-snug';
+    addrEl.textContent = single.location.address;
+    wrap.appendChild(addrEl);
+  }
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className =
+    'mt-1 w-full rounded-lg bg-[#245C43] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1D4B36] transition-colors cursor-pointer';
+  btn.textContent = isSelected ? 'UMKM Terpilih' : 'Jadikan Lokasi Jastip';
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    onSelect(single);
+  });
+  wrap.appendChild(btn);
+
+  return wrap;
+}
+
 export function LocationPickerMap({
   latitude,
   longitude,
@@ -95,14 +302,28 @@ export function LocationPickerMap({
   defaultCenter = PICKER_KOTAGAJAH_CENTER,
   defaultZoom = PICKER_KOTAGAJAH_ZOOM,
   serviceAreas = [],
+  umkmItems,
+  selectedUmkmId = null,
+  onSelectUmkm,
+  umkmLoading = false,
+  umkmError = null,
+  onRetryUmkmLoad,
+  customMarkerVariant = 'default',
+  showUmkmLegend = false,
+  heightClassName,
 }: LocationPickerMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const pickerMarkerRef = useRef<L.Marker | null>(null);
   const existingLayerRef = useRef<L.LayerGroup | null>(null);
+  const umkmLayerRef = useRef<L.LayerGroup | null>(null);
   const serviceAreaLayerRef = useRef<L.LayerGroup | null>(null);
+  const selectedUmkmMarkerRef = useRef<L.Marker | null>(null);
+  const hasFittedUmkmRef = useRef(false);
+
   const onPickRef = useRef(onPickCoordinates);
   const onSelectExistingRef = useRef(onSelectExistingLocation);
+  const onSelectUmkmRef = useRef(onSelectUmkm);
   const searchAbortRef = useRef<AbortController | null>(null);
 
   const [tileError, setTileError] = useState(false);
@@ -113,6 +334,16 @@ export function LocationPickerMap({
   const [locatingDevice, setLocatingDevice] = useState(false);
   const [deviceGeoError, setDeviceGeoError] = useState<string | null>(null);
 
+  const hasUmkmLayer = Array.isArray(umkmItems);
+  const umkmGroups = useMemo(
+    () => (umkmItems ? groupUmkmByCoordinates(umkmItems) : []),
+    [umkmItems]
+  );
+  const validUmkmCount = useMemo(
+    () => umkmGroups.reduce((sum, g) => sum + g.items.length, 0),
+    [umkmGroups]
+  );
+
   useEffect(() => {
     onPickRef.current = onPickCoordinates;
   }, [onPickCoordinates]);
@@ -120,6 +351,10 @@ export function LocationPickerMap({
   useEffect(() => {
     onSelectExistingRef.current = onSelectExistingLocation;
   }, [onSelectExistingLocation]);
+
+  useEffect(() => {
+    onSelectUmkmRef.current = onSelectUmkm;
+  }, [onSelectUmkm]);
 
   // Initialize Leaflet map centered on active area or fallback center
   useEffect(() => {
@@ -163,6 +398,9 @@ export function LocationPickerMap({
     const existingLayer = L.layerGroup().addTo(map);
     existingLayerRef.current = existingLayer;
 
+    const umkmLayer = L.layerGroup().addTo(map);
+    umkmLayerRef.current = umkmLayer;
+
     map.on('click', (event: L.LeafletMouseEvent) => {
       setDeviceGeoError(null);
       setSearchResults([]);
@@ -196,13 +434,14 @@ export function LocationPickerMap({
       mapRef.current = null;
       pickerMarkerRef.current = null;
       existingLayerRef.current = null;
+      umkmLayerRef.current = null;
       serviceAreaLayerRef.current = null;
     };
-    // Intentionally run once on mount; marker syncing handled in dedicated effect below.
+    // Intentionally run once on mount; marker syncing handled in dedicated effects below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync draggable picker marker with selected coordinates
+  // Sync draggable custom picker marker with selected coordinates
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -216,17 +455,32 @@ export function LocationPickerMap({
     }
 
     const latLng: [number, number] = [latitude, longitude];
+    const desiredIcon =
+      customMarkerVariant === 'custom_pickup'
+        ? createCustomPickupMarkerIcon()
+        : createPickerMarkerIcon();
 
     if (!pickerMarkerRef.current) {
       const marker = L.marker(latLng, {
         draggable: true,
-        icon: createPickerMarkerIcon(),
+        icon: desiredIcon,
         zIndexOffset: 1000,
       }).addTo(map);
 
-      marker.bindTooltip('Geser pin untuk menyesuaikan titik', {
-        direction: 'top',
-        offset: [0, -40],
+      marker.bindTooltip(
+        customMarkerVariant === 'custom_pickup'
+          ? 'Lokasi Jastip pilihan Anda (geser untuk menyesuaikan)'
+          : 'Geser pin untuk menyesuaikan titik',
+        {
+          direction: 'top',
+          offset: [0, -44],
+        }
+      );
+
+      marker.on('click', () => {
+        if (selectedUmkmMarkerRef.current) {
+          selectedUmkmMarkerRef.current.openPopup();
+        }
       });
 
       marker.on('dragend', () => {
@@ -241,6 +495,7 @@ export function LocationPickerMap({
 
       pickerMarkerRef.current = marker;
     } else {
+      pickerMarkerRef.current.setIcon(desiredIcon);
       const current = pickerMarkerRef.current.getLatLng();
       if (
         Math.abs(current.lat - latitude) > 1e-7 ||
@@ -249,7 +504,7 @@ export function LocationPickerMap({
         pickerMarkerRef.current.setLatLng(latLng);
       }
     }
-  }, [latitude, longitude]);
+  }, [latitude, longitude, customMarkerVariant]);
 
   // Render existing shared locations from public.locations so owners can spot and reuse them
   useEffect(() => {
@@ -279,6 +534,78 @@ export function LocationPickerMap({
       circle.addTo(layer);
     }
   }, [existingLocations]);
+
+  // Render registered active UMKM markers grouped by coordinate so overlapping markers are all selectable
+  useEffect(() => {
+    const map = mapRef.current;
+    const layer = umkmLayerRef.current;
+    if (!map || !layer) return;
+
+    layer.clearLayers();
+    selectedUmkmMarkerRef.current = null;
+    if (!hasUmkmLayer || umkmGroups.length === 0) return;
+
+    const wibTime = getWibTimeParts();
+
+    for (const group of umkmGroups) {
+      const hasOpenBusiness = group.items.some(
+        (entry) => getOperatingStatus(entry.business.weeklySchedule, wibTime).state === 'open'
+      );
+      const isSelected = Boolean(
+        selectedUmkmId && group.items.some((entry) => entry.business.id === selectedUmkmId)
+      );
+
+      const marker = L.marker([group.latitude, group.longitude], {
+        icon: createJastipUmkmMarkerIcon({
+          count: group.items.length,
+          hasOpenBusiness,
+          isSelected,
+        }),
+        zIndexOffset: isSelected ? 600 : group.items.length > 1 ? 400 : 200,
+        title:
+          group.items.length > 1
+            ? `${group.items.length} UMKM di ${group.locationLabel}`
+            : group.items[0]?.business.name ?? group.locationLabel,
+      });
+
+      marker.bindTooltip(
+        group.items.length > 1
+          ? `${group.items.length} UMKM di lokasi ini`
+          : group.items[0]?.business.name ?? group.locationLabel,
+        { direction: 'top', offset: [0, -18] }
+      );
+
+      marker.bindPopup(
+        () =>
+          buildUmkmGroupPopup(group, selectedUmkmId, (picked) => {
+            map.closePopup();
+            onSelectUmkmRef.current?.(picked);
+            map.flyTo([picked.location.latitude, picked.location.longitude], Math.max(map.getZoom(), 16), {
+              duration: 0.45,
+            });
+          }),
+        { maxWidth: 280 }
+      );
+
+      marker.addTo(layer);
+      if (isSelected) {
+        selectedUmkmMarkerRef.current = marker;
+      }
+    }
+
+    // Fit map view once to show all registered UMKM when no custom point is picked yet
+    if (!hasFittedUmkmRef.current && latitude === null && longitude === null) {
+      hasFittedUmkmRef.current = true;
+      const bounds = L.latLngBounds(umkmGroups.map((g) => [g.latitude, g.longitude] as [number, number]));
+      if (bounds.isValid()) {
+        map.fitBounds(bounds, {
+          padding: [40, 40],
+          maxZoom: 15,
+          animate: false,
+        });
+      }
+    }
+  }, [hasUmkmLayer, umkmGroups, selectedUmkmId, latitude, longitude]);
 
   // Render configurable active service area boundaries as subtle green circles
   useEffect(() => {
@@ -312,6 +639,17 @@ export function LocationPickerMap({
 
   const handleRecenterKotagajah = () => {
     setDeviceGeoError(null);
+    if (umkmGroups.length > 0 && mapRef.current) {
+      const bounds = L.latLngBounds(umkmGroups.map((g) => [g.latitude, g.longitude] as [number, number]));
+      if (bounds.isValid()) {
+        mapRef.current.fitBounds(bounds, {
+          padding: [40, 40],
+          maxZoom: 15,
+          animate: true,
+        });
+        return;
+      }
+    }
     mapRef.current?.flyTo(defaultCenter, defaultZoom, {
       duration: 0.6,
     });
@@ -421,6 +759,9 @@ export function LocationPickerMap({
     });
   };
 
+  const mapHeightClass =
+    heightClassName ?? (hasUmkmLayer ? 'h-[320px] sm:h-[400px] lg:h-[440px]' : 'h-[300px] sm:h-[360px]');
+
   return (
     <div className="space-y-3">
       {/* Visual instruction */}
@@ -429,12 +770,20 @@ export function LocationPickerMap({
           <MapPin className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{instructionText}</span>
         </div>
-        {isReverseGeocoding && (
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#245C43]">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            <span>Mencari alamat...</span>
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          {hasUmkmLayer && !umkmLoading && !umkmError && (
+            <span className="inline-flex items-center gap-1 rounded-md bg-white/90 px-2 py-0.5 text-[11px] font-semibold text-[#245C43] tabular-nums">
+              <Store className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{validUmkmCount} UMKM</span>
+            </span>
+          )}
+          {isReverseGeocoding && (
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#245C43]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <span>Mencari alamat...</span>
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Explicit Nominatim search (button/Enter only, respects rate limit) */}
@@ -550,7 +899,7 @@ export function LocationPickerMap({
           className="h-9 text-xs bg-white"
         >
           <LocateFixed className="h-3.5 w-3.5 text-[#5B8C68]" aria-hidden="true" />
-          <span>Pusat Area</span>
+          <span>{hasUmkmLayer && umkmGroups.length > 0 ? 'Lihat Semua UMKM' : 'Pusat Area'}</span>
         </Button>
       </div>
 
@@ -564,18 +913,48 @@ export function LocationPickerMap({
         </div>
       )}
 
+      {umkmError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+        >
+          <span className="flex items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Daftar UMKM terdaftar gagal dimuat: {umkmError}</span>
+          </span>
+          {onRetryUmkmLoad && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onRetryUmkmLoad}
+              className="h-7 bg-white px-2.5 text-[11px]"
+            >
+              Coba Lagi
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Map canvas */}
       <div className="relative overflow-hidden rounded-xl border border-[#DCE5DC] bg-[#E8F0E8] shadow-inner">
         <div
           ref={containerRef}
-          className="jekiy-leaflet-container h-[300px] w-full sm:h-[360px]"
-          aria-label="Peta interaktif pemilihan titik lokasi usaha di Area Layanan JEKIY"
+          className={`jekiy-leaflet-container w-full ${mapHeightClass}`}
+          aria-label="Peta interaktif pemilihan titik lokasi di Area Layanan JEKIY"
         />
 
         {tileError && (
           <div className="absolute left-3 right-3 top-3 z-[500] flex items-center gap-2 rounded-lg border border-amber-200 bg-white/95 px-3 py-2 text-[11px] text-amber-900 shadow">
             <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>Sebagian ubin peta OpenStreetMap gagal dimuat. Periksa koneksi internet Anda.</span>
+          </div>
+        )}
+
+        {umkmLoading && (
+          <div className="pointer-events-none absolute right-3 top-3 z-[500] inline-flex items-center gap-1.5 rounded-full border border-[#DCE5DC] bg-white/95 px-3 py-1 text-[11px] font-semibold text-[#245C43] shadow-sm">
+            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+            <span>Memuat UMKM...</span>
           </div>
         )}
 
@@ -587,11 +966,53 @@ export function LocationPickerMap({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#788278]">
-        <span>
-          Titik hijau muda = lokasi terdaftar yang bisa dipakai bersama. Geser pin utama untuk penyesuaian akurat.
-        </span>
-      </div>
+      {showUmkmLegend ? (
+        <div className="space-y-1.5 text-[11px] text-[#788278]">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/70 px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#26352C]">
+              <span
+                className="inline-block h-3 w-3 rounded-full border-2 border-white bg-[#245C43] shadow-sm"
+                aria-hidden="true"
+              />
+              UMKM terdaftar (buka)
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#26352C]">
+              <span
+                className="inline-block h-3 w-3 rounded-full border-2 border-white bg-[#5B8C68] shadow-sm"
+                aria-hidden="true"
+              />
+              UMKM (belum buka/tutup)
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#245C43]">
+              <span
+                className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-white bg-[#245C43] text-[9px] font-bold text-white shadow-sm"
+                aria-hidden="true"
+              >
+                2
+              </span>
+              Beberapa UMKM di satu titik
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#C2410C]">
+              <span
+                className="inline-block h-3 w-3 rounded-full border-2 border-white bg-[#C2410C] shadow-sm"
+                aria-hidden="true"
+              />
+              Lokasi pilihan Anda
+            </span>
+          </div>
+          {!umkmLoading && !umkmError && validUmkmCount === 0 && (
+            <p className="text-[11px] text-[#788278]">
+              Belum ada UMKM aktif berkoordinat valid saat ini. Anda tetap bisa mengetuk lokasi mana pun di peta untuk memilih titik Jastip Custom.
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#788278]">
+          <span>
+            Titik hijau muda = lokasi terdaftar yang bisa dipakai bersama. Geser pin utama untuk penyesuaian akurat.
+          </span>
+        </div>
+      )}
 
       {reverseGeocodeError && (
         <div
@@ -605,3 +1026,4 @@ export function LocationPickerMap({
     </div>
   );
 }
+

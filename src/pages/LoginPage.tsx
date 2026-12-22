@@ -15,6 +15,7 @@ import {
 import { Button } from '@/src/components/ui/button';
 import { Card } from '@/src/components/ui/card';
 import { Input } from '@/src/components/ui/input';
+import { PasswordInput } from '@/src/components/ui/password-input';
 
 interface LoginLocationState {
   from?: string;
@@ -252,9 +253,8 @@ export function LoginPage() {
             <label htmlFor="login-password" className="block text-xs font-semibold text-[#26352C]">
               Kata Sandi
             </label>
-            <Input
+            <PasswordInput
               id="login-password"
-              type="password"
               autoComplete="current-password"
               required
               value={password}

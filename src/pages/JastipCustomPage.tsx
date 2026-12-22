@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '@/src/hooks/useAuth';
+import { usePublicUmkm } from '@/src/hooks/usePublicUmkm';
 import { DP_THRESHOLD_AMOUNT } from '@/src/lib/dp';
 import { ORDER_STATUS_LABELS } from '@/src/lib/orderStatus';
 import {
@@ -45,6 +46,7 @@ import type {
   JastipSettingsRow,
   OrderWithDetails,
   ServiceAreaRow,
+  UmkmWithLocation,
 } from '@/src/types';
 import {
   LocationPickerMap,
@@ -74,18 +76,25 @@ function makeDraftItem(): DraftJastipItem {
 
 export function JastipCustomPage() {
   const { user, profile } = useAuth();
+  const {
+    items: registeredUmkm,
+    loading: umkmLoading,
+    error: umkmError,
+    reload: reloadUmkm,
+  } = usePublicUmkm();
 
   const [serviceAreas, setServiceAreas] = useState<ServiceAreaRow[]>([]);
   const [areasTableAvailable, setAreasTableAvailable] = useState(true);
   const [jastipSettings, setJastipSettings] = useState<JastipSettingsRow>(DEFAULT_JASTIP_SETTINGS);
   const [tariff, setTariff] = useState<ShippingTariff>(DEFAULT_SHIPPING_TARIFF);
 
-  // Pickup location state (any place on map, not restricted to registered UMKM)
+  // Pickup location state (any place on map, or click a registered UMKM marker)
   const [pickupLat, setPickupLat] = useState<number | null>(null);
   const [pickupLng, setPickupLng] = useState<number | null>(null);
   const [pickupAddress, setPickupAddress] = useState('');
   const [pickupPlaceName, setPickupPlaceName] = useState('');
   const [pickupLocationNotes, setPickupLocationNotes] = useState('');
+  const [selectedUmkmId, setSelectedUmkmId] = useState<string | null>(null);
   const [pickupGeocoding, setPickupGeocoding] = useState(false);
   const [pickupGeocodeError, setPickupGeocodeError] = useState<string | null>(null);
   const pickupAbortRef = useRef<AbortController | null>(null);
@@ -221,6 +230,7 @@ export function JastipCustomPage() {
   }, [routeResult, tariff]);
 
   const handlePickPickup = useCallback(async (payload: PickedCoordinatesPayload) => {
+    setSelectedUmkmId(null);
     setPickupLat(payload.latitude);
     setPickupLng(payload.longitude);
     setPickupGeocodeError(null);
@@ -249,6 +259,18 @@ export function JastipCustomPage() {
         setPickupGeocoding(false);
       }
     }
+  }, []);
+
+  const handleSelectRegisteredUmkm = useCallback((item: UmkmWithLocation) => {
+    pickupAbortRef.current?.abort();
+    setPickupGeocoding(false);
+    setPickupGeocodeError(null);
+    setSelectedUmkmId(item.business.id);
+    setPickupLat(Number(item.location.latitude.toFixed(6)));
+    setPickupLng(Number(item.location.longitude.toFixed(6)));
+    setPickupPlaceName(item.business.name);
+    setPickupAddress(item.location.address);
+    setPickupLocationNotes(item.location.landmarkNote ?? '');
   }, []);
 
   const handlePickDelivery = useCallback(async (payload: PickedCoordinatesPayload) => {
@@ -439,6 +461,7 @@ export function JastipCustomPage() {
               onClick={() => {
                 setCreatedOrder(null);
                 setItems([makeDraftItem()]);
+                setSelectedUmkmId(null);
                 setPickupPlaceName('');
                 setPickupLocationNotes('');
                 setOrderNotes('');
@@ -512,7 +535,7 @@ export function JastipCustomPage() {
                 Pilih Lokasi Toko, Warung, atau Pasar
               </h2>
               <p className="mt-1 text-xs text-[#788278]">
-                Lokasi tidak harus UMKM terdaftar di JEKIY. Lingkaran hijau menunjukkan area layanan aktif saat ini.
+                Pilih marker UMKM terdaftar (hijau) atau ketuk lokasi mana pun di peta untuk menentukan titik bebas. Lingkaran hijau putus-putus menandakan area layanan aktif.
               </p>
             </div>
 
@@ -524,11 +547,34 @@ export function JastipCustomPage() {
               reverseGeocodeError={pickupGeocodeError}
               onPickCoordinates={(p) => void handlePickPickup(p)}
               onSelectExistingLocation={() => undefined}
-              instructionText="Ketuk peta atau cari nama toko/pasar untuk memilih titik pembelian"
+              instructionText="Pilih marker UMKM terdaftar atau ketuk peta untuk lokasi custom"
               searchPlaceholder="Cari nama toko, warung, pasar, atau jalan..."
               defaultCenter={defaultMapCenter}
               serviceAreas={serviceAreas}
+              umkmItems={registeredUmkm}
+              selectedUmkmId={selectedUmkmId}
+              onSelectUmkm={handleSelectRegisteredUmkm}
+              umkmLoading={umkmLoading}
+              umkmError={umkmError}
+              onRetryUmkmLoad={() => void reloadUmkm()}
+              customMarkerVariant="custom_pickup"
+              showUmkmLegend
             />
+
+            {selectedUmkmId && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#245C43]/30 bg-[#E8F0E8]/60 px-3.5 py-2.5 text-xs text-[#245C43]">
+                <span>
+                  Titik pembelian dipilih dari UMKM terdaftar: <strong>{pickupPlaceName}</strong>. Ketuk titik lain di peta jika ingin beralih ke lokasi custom.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedUmkmId(null)}
+                  className="text-[11px] font-semibold underline underline-offset-2 hover:text-[#1D4B36] cursor-pointer"
+                >
+                  Ubah sebagai custom
+                </button>
+              </div>
+            )}
 
             {pickupLat !== null && pickupLng !== null && (
               <div

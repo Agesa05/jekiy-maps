@@ -60,13 +60,18 @@ export function Navbar() {
   return (
     <header className="sticky top-0 z-40 border-b border-[#DCE5DC] bg-white/95 backdrop-blur-sm">
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6">
-        {/* Zone 1: Brand wordmark only */}
+        {/* Zone 1: Brand logo */}
         <Link
           to="/"
           onClick={() => setMobileOpen(false)}
-          className="font-display text-xl font-extrabold tracking-tight text-[#245C43] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#245C43] rounded-md"
+          aria-label="JEKIY — Kembali ke Beranda"
+          className="inline-flex items-center shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#245C43]"
         >
-          JEKIY
+          <img
+            src="/assets/aistudio/Logo_Pengiriman_Cepat_Jekiy_Moda_f6c1cd13.png"
+            alt="JEKIY"
+            className="h-11 w-auto object-contain sm:h-12 mix-blend-multiply"
+          />
         </Link>
 
         {/* Zone 2: Clean single-line role-based navigation links */}
