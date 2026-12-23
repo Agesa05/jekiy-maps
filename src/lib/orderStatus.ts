@@ -287,6 +287,17 @@ export const ORDER_ACTIVITY_LABELS: Record<OrderActivityType, string> = {
   status_changed: 'Perubahan status pesanan',
   order_completed: 'Pesanan selesai',
   whatsapp_notification: 'Notifikasi WhatsApp',
+  address_verified_in_area: 'Alamat terverifikasi dalam area',
+  address_routing_failed: 'Routing OSRM backend gagal (ongkir dikosongkan)',
+  address_out_of_area: 'Alamat di luar area layanan',
+  address_not_found: 'Alamat tidak ditemukan / butuh Admin',
+  address_needs_confirmation: 'Perlu konfirmasi pembeli / tinjauan Admin',
+  address_backend_verified: 'Alamat & rute OSRM terverifikasi backend',
+  regular_price_shipping_approved: 'Pembeli menyetujui harga & ongkir',
+  regular_area_exception_approved: 'Pengecualian area disetujui Admin',
+  regular_area_rejected: 'Area/alamat ditolak Admin',
+  regular_shipping_recalculated: 'Ongkir pesanan reguler dihitung ulang',
+  service_area_updated_for_order: 'Area layanan pesanan diperbarui Admin',
 };
 
 export function isOrderConfirmedStatus(order: {
@@ -301,18 +312,25 @@ export function isOrderConfirmedStatus(order: {
 
 export function isExceptionOrder(order: {
   status: OrderLifecycleStatus;
+  dispatch_status?: string | null;
   dp_status?: DpStatus;
   issue_category?: string | null;
   service_area_review_status?: string | null;
+  address_verification_status?: string | null;
+  routing_status?: string | null;
 }): boolean {
   return (
     order.status === 'issue_reported' ||
-    order.status === 'waiting_driver' ||
+    (order.status === 'waiting_driver' && order.dispatch_status !== 'searching') ||
     order.status === 'awaiting_area_approval' ||
     order.status === 'awaiting_admin_confirmation' ||
     order.status === 'dp_pending_verification' ||
     order.dp_status === 'pending_verification' ||
     order.service_area_review_status === 'pending' ||
+    order.address_verification_status === 'out_of_area' ||
+    order.address_verification_status === 'address_not_found' ||
+    order.address_verification_status === 'needs_confirmation' ||
+    order.routing_status === 'failed' ||
     Boolean(order.issue_category)
   );
 }

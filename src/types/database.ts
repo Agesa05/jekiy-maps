@@ -217,7 +217,72 @@ export type OrderActivityType =
   | 'final_payment_collected'
   | 'status_changed'
   | 'order_completed'
-  | 'whatsapp_notification';
+  | 'whatsapp_notification'
+  | 'address_verified_in_area'
+  | 'address_routing_failed'
+  | 'address_out_of_area'
+  | 'address_not_found'
+  | 'address_needs_confirmation'
+  | 'address_backend_verified'
+  | 'regular_price_shipping_approved'
+  | 'regular_area_exception_approved'
+  | 'regular_area_rejected'
+  | 'regular_shipping_recalculated'
+  | 'service_area_updated_for_order';
+
+export type AddressVerificationStatus =
+  | 'unverified'
+  | 'verified_in_area'
+  | 'out_of_area'
+  | 'address_not_found'
+  | 'needs_confirmation'
+  | 'admin_approved'
+  | 'admin_rejected';
+
+export type AddressVerificationOutcome =
+  | 'in_area'
+  | 'out_of_area'
+  | 'address_not_found'
+  | 'coord_mismatch'
+  | 'driver_gps_invalid'
+  | 'needs_buyer_confirmation'
+  | 'admin_approved_exception'
+  | 'admin_rejected'
+  | 'admin_area_updated'
+  | 'routing_failed'
+  | 'shipping_calculated';
+
+export type AddressVerificationSource =
+  | 'backend_edge_fn'
+  | 'driver_exception_report'
+  | 'admin_review';
+
+export interface OrderAddressVerificationLogRow {
+  id: string;
+  order_id: string;
+  actor_id: string | null;
+  actor_role: 'driver' | 'admin' | 'system';
+  outcome: AddressVerificationOutcome;
+  previous_status: string | null;
+  new_status: string | null;
+  reported_latitude: number | null;
+  reported_longitude: number | null;
+  driver_gps_latitude?: number | null;
+  driver_gps_longitude?: number | null;
+  driver_gps_accuracy_m?: number | null;
+  driver_gps_captured_at?: string | null;
+  buyer_pin_latitude?: number | null;
+  buyer_pin_longitude?: number | null;
+  pin_mismatch_meters?: number | null;
+  verification_source?: AddressVerificationSource | null;
+  matched_service_area_id: string | null;
+  matched_service_area_name: string | null;
+  routing_provider: string | null;
+  route_distance_km: number | null;
+  route_duration_minutes: number | null;
+  notes: string | null;
+  created_at: string;
+}
 
 export interface OrderCommunicationLogRow {
   id: string;
@@ -419,6 +484,19 @@ export interface OrderRow {
   purchase_receipt_file_name?: string | null;
   purchase_receipt_mime_type?: string | null;
   purchase_receipt_uploaded_at?: string | null;
+  // Migration 014: combined Driver + Admin address verification & backend GPS/OSRM audit
+  address_verification_status?: AddressVerificationStatus | null;
+  address_verified_at?: string | null;
+  address_verified_by?: string | null;
+  address_verification_note?: string | null;
+  address_verified_latitude?: number | null;
+  address_verified_longitude?: number | null;
+  driver_check_latitude?: number | null;
+  driver_check_longitude?: number | null;
+  driver_check_accuracy_m?: number | null;
+  driver_check_captured_at?: string | null;
+  address_coord_mismatch_m?: number | null;
+  address_verification_source?: AddressVerificationSource | null;
   status: OrderLifecycleStatus;
   payment_status: PaymentStatus;
   settlement_status: SettlementStatus;

@@ -150,9 +150,50 @@ export function canDriverPurchaseProducts(order: {
   buyer_price_approved_at?: string | null;
   dp_required?: boolean;
   dp_status?: DpStatus;
+  address_verification_status?:
+    | 'unverified'
+    | 'verified_in_area'
+    | 'out_of_area'
+    | 'address_not_found'
+    | 'needs_confirmation'
+    | 'admin_approved'
+    | 'admin_rejected'
+    | null;
+  service_area_status?: 'inside' | 'outside' | 'unknown';
+  service_area_review_status?: 'not_required' | 'pending' | 'approved' | 'rejected';
+  routing_status?: string;
+  routing_provider?: string | null;
+  route_distance_km?: number | null;
+  total_shipping_fee?: number | null;
 }): boolean {
   if (order.order_type === 'custom_jastip' && !order.buyer_price_approved_at) {
     return false;
+  }
+  if (
+    (order.order_type ?? 'regular') === 'regular' &&
+    order.address_verification_status !== undefined &&
+    order.address_verification_status !== null
+  ) {
+    const addrOk =
+      order.address_verification_status === 'verified_in_area' ||
+      order.address_verification_status === 'admin_approved';
+    const areaOk =
+      order.service_area_status === 'inside' ||
+      (order.service_area_review_status === 'approved' &&
+        order.address_verification_status === 'admin_approved');
+    const providerOk =
+      order.routing_provider === 'osrm_osm_backend' ||
+      order.routing_provider === 'admin_verified';
+    const shippingOk =
+      order.routing_status === 'calculated' &&
+      providerOk &&
+      order.route_distance_km !== null &&
+      order.route_distance_km !== undefined &&
+      order.total_shipping_fee !== null &&
+      order.total_shipping_fee !== undefined;
+    if (!addrOk || !areaOk || !shippingOk || !order.buyer_price_approved_at) {
+      return false;
+    }
   }
   if (!order.dp_required) return true;
   return order.dp_status === 'verified';

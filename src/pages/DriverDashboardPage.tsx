@@ -48,6 +48,13 @@ import {
   buildOsmViewUrl,
   validateJastipAssetFile,
 } from '@/src/lib/serviceArea';
+import {
+  ADDRESS_VERIFICATION_STATUS_LABELS,
+  getRegularPurchaseLockReason,
+  isRegularAddressVerified,
+  isRegularOrderM14Managed,
+  isRegularShippingReady,
+} from '@/src/lib/regularAddressVerification';
 import { formatDistanceKm } from '@/src/lib/shipping';
 import { supabase } from '@/src/lib/supabase';
 import { cn } from '@/src/lib/utils';
@@ -61,6 +68,7 @@ import {
   driverAdvanceOrderStep,
   driverConfirmProductsAvailability,
   driverReportOrderIssue,
+  driverReportRegularAddressException,
   expireStaleDriverOffer,
   fetchAssignedOrdersForDriver,
   fetchDriverAvailability,
@@ -71,6 +79,8 @@ import {
   toggleOrderStopPickedUp,
   updateDriverAvailability,
   updateDriverLocationAndAvailability,
+  verifyRegularOrderAddressViaBackend,
+  type DriverGpsEvidenceInput,
   type DriverNotificationsQueryResult,
   type OrdersQueryResult,
 } from '@/src/services/shippingService';
@@ -195,6 +205,13 @@ export function DriverDashboardPage() {
   const [previewTitle, setPreviewTitle] = useState('');
   const [previewMime, setPreviewMime] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
+
+  // Migration 014: Regular-order address & service-area verification form state
+  const [verifyingAddrOrderId, setVerifyingAddrOrderId] = useState<string | null>(null);
+  const [addrNote, setAddrNote] = useState('');
+  const [addrLatInput, setAddrLatInput] = useState('');
+  const [addrLngInput, setAddrLngInput] = useState('');
+  const [verifyingAddrBusy, setVerifyingAddrBusy] = useState(false);
 
   // Track expired offers already sent to expire_stale_driver_offer so we don't spam RPC every second
   const expiringOfferKeysRef = useRef<Set<string>>(new Set());
@@ -556,20 +573,42 @@ export function DriverDashboardPage() {
     setError(null);
     setFeedback(null);
     try {
-      await driverConfirmProductsAvailability(
+      const updated = await driverConfirmProductsAvailability(
         order.id,
         available,
         available ? undefined : unavailableReason
       );
       setUnavailableOrderId(null);
       setUnavailableReason('');
-      setFeedback(
-        available
-          ? order.dp_required
+      if (!available) {
+        setFeedback(`Produk tidak tersedia pada ${order.order_code} telah dilaporkan ke Admin.`);
+      } else if (isRegularOrderM14Managed(updated)) {
+        if (updated.status === 'awaiting_price_confirmation') {
+          setFeedback(
+            `Produk ${order.order_code} tersedia & alamat terverifikasi! Menunggu pembeli menyetujui harga produk dan ongkir final.`
+          );
+        } else if (updated.status === 'awaiting_area_approval') {
+          setFeedback(
+            `Produk ${order.order_code} tersedia, namun alamat/area layanan masih menunggu tinjauan Admin.`
+          );
+        } else if (!isRegularAddressVerified(updated)) {
+          setFeedback(
+            `Produk ${order.order_code} tersedia. Lanjutkan verifikasi alamat tujuan terlebih dahulu sebelum meminta persetujuan pembeli/DP.`
+          );
+        } else if (!isRegularShippingReady(updated)) {
+          setFeedback(
+            `Produk ${order.order_code} tersedia, namun ongkir final belum terhitung (routing gagal). Admin akan memeriksa jarak rute.`
+          );
+        } else {
+          setFeedback(`Ketersediaan produk ${order.order_code} berhasil disimpan.`);
+        }
+      } else {
+        setFeedback(
+          order.dp_required
             ? `Produk ${order.order_code} tersedia. Menunggu pembeli membayar DP 70% dan verifikasi Admin sebelum membeli.`
             : `Produk ${order.order_code} tersedia (tanpa DP). Silakan lanjutkan pembelian.`
-          : `Produk tidak tersedia pada ${order.order_code} telah dilaporkan ke Admin.`
-      );
+        );
+      }
       await loadDriverData();
     } catch (err) {
       setError(
@@ -577,6 +616,174 @@ export function DriverDashboardPage() {
       );
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleOpenAddressVerification = (order: OrderWithDetails) => {
+    setVerifyingAddrOrderId(order.id);
+    setAddrNote(order.address_verification_note ?? '');
+    const initialLat = order.address_verified_latitude ?? null;
+    const initialLng = order.address_verified_longitude ?? null;
+    setAddrLatInput(initialLat !== null ? String(initialLat) : '');
+    setAddrLngInput(initialLng !== null ? String(initialLng) : '');
+    setError(null);
+    setFeedback(null);
+  };
+
+  const captureDriverGpsEvidence = async (): Promise<DriverGpsEvidenceInput> => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      return {
+        driverGpsLatitude: null,
+        driverGpsLongitude: null,
+        driverGpsAccuracyMeters: null,
+        driverGpsTimestampMs: null,
+      };
+    }
+
+    return new Promise((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          resolve({
+            driverGpsLatitude: pos.coords.latitude,
+            driverGpsLongitude: pos.coords.longitude,
+            driverGpsAccuracyMeters: Number.isFinite(pos.coords.accuracy)
+              ? pos.coords.accuracy
+              : null,
+            driverGpsTimestampMs: Number.isFinite(pos.timestamp)
+              ? pos.timestamp
+              : Date.now(),
+          });
+        },
+        () => {
+          // Do not fabricate coordinates if GPS is denied/unavailable;
+          // backend will escalate to needs_confirmation for Admin / buyer review.
+          resolve({
+            driverGpsLatitude: null,
+            driverGpsLongitude: null,
+            driverGpsAccuracyMeters: null,
+            driverGpsTimestampMs: null,
+          });
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+      );
+    });
+  };
+
+  const handleVerifyRegularAddress = async (
+    order: OrderWithDetails,
+    outcome: 'in_area' | 'out_of_area' | 'address_not_found'
+  ) => {
+    if (
+      (outcome === 'out_of_area' || outcome === 'address_not_found') &&
+      !addrNote.trim()
+    ) {
+      setError(
+        'Catatan wajib diisi saat melaporkan alamat di luar area atau alamat tidak ditemukan.'
+      );
+      return;
+    }
+
+    const latRaw = addrLatInput.trim();
+    const lngRaw = addrLngInput.trim();
+    let reportedLat: number | null = null;
+    let reportedLng: number | null = null;
+
+    if (latRaw !== '' || lngRaw !== '') {
+      const parsedLat = Number(latRaw);
+      const parsedLng = Number(lngRaw);
+      if (
+        !Number.isFinite(parsedLat) ||
+        !Number.isFinite(parsedLng) ||
+        parsedLat < -90 ||
+        parsedLat > 90 ||
+        parsedLng < -180 ||
+        parsedLng > 180
+      ) {
+        setError('Koordinat lintang/bujur tidak valid. Pastikan format desimal benar.');
+        return;
+      }
+      reportedLat = parsedLat;
+      reportedLng = parsedLng;
+    }
+
+    if (outcome === 'in_area' && (reportedLat === null || reportedLng === null)) {
+      setError(
+        'Isi koordinat hasil pemeriksaan aktual terlebih dahulu (tidak boleh menggunakan pin awal pembeli secara otomatis).'
+      );
+      return;
+    }
+
+    setVerifyingAddrBusy(true);
+    setError(null);
+    setFeedback(null);
+
+    try {
+      const gpsEvidence = await captureDriverGpsEvidence();
+
+      let updated: OrderWithDetails;
+      let backendMessage: string | undefined;
+
+      if (outcome === 'in_area') {
+        const res = await verifyRegularOrderAddressViaBackend({
+          orderId: order.id,
+          note: addrNote.trim() || undefined,
+          reportedLatitude: reportedLat,
+          reportedLongitude: reportedLng,
+          ...gpsEvidence,
+        });
+        updated = res.order;
+        backendMessage = res.verification.message;
+      } else {
+        updated = await driverReportRegularAddressException({
+          orderId: order.id,
+          outcome,
+          note: addrNote.trim(),
+          reportedLatitude: reportedLat,
+          reportedLongitude: reportedLng,
+          ...gpsEvidence,
+        });
+      }
+
+      setVerifyingAddrOrderId(null);
+      setAddrNote('');
+
+      if (updated.address_verification_status === 'needs_confirmation') {
+        setFeedback(
+          backendMessage ||
+            `Verifikasi ${order.order_code} tidak dapat dipastikan otomatis (misalnya GPS perangkat tidak aktif/jauh atau koordinat berbeda dari pin pembeli). Pesanan diteruskan ke konfirmasi pembeli / Admin.`
+        );
+      } else if (updated.address_verification_status === 'out_of_area') {
+        setFeedback(
+          outcome === 'in_area'
+            ? `Backend menolak klaim "Dalam Area" pada ${order.order_code} karena koordinat berada di luar area layanan aktif. Pesanan otomatis diteruskan ke Admin.`
+            : `Pesanan ${order.order_code} dilaporkan di luar area layanan. Pembelian dihentikan & diteruskan ke Admin.`
+        );
+      } else if (updated.address_verification_status === 'address_not_found') {
+        setFeedback(
+          `Alamat ${order.order_code} dilaporkan tidak ditemukan. Pembelian dihentikan & diteruskan ke Admin.`
+        );
+      } else if (updated.routing_status !== 'calculated') {
+        setFeedback(
+          `Alamat ${order.order_code} terverifikasi dalam area, namun perhitungan jarak rute OSRM backend gagal/belum valid. Ongkir dikosongkan dan Admin telah diberitahu.`
+        );
+      } else if (updated.status === 'awaiting_price_confirmation') {
+        setFeedback(
+          `Alamat & ongkir backend ${order.order_code} (${formatDistanceKm(Number(updated.route_distance_km))}) terverifikasi! Menunggu persetujuan pembeli sebelum DP/pembelian.`
+        );
+      } else {
+        setFeedback(
+          `Alamat ${order.order_code} terverifikasi backend dalam area (jarak ${formatDistanceKm(Number(updated.route_distance_km))}). Lanjutkan cek ketersediaan produk di UMKM.`
+        );
+      }
+      await loadDriverData();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal menyimpan hasil verifikasi alamat tujuan.'
+      );
+    } finally {
+      setVerifyingAddrBusy(false);
     }
   };
 
@@ -1258,12 +1465,50 @@ export function DriverDashboardPage() {
             const dpRequired = order.dp_required ?? dpCalc.dpRequired;
             const dpStatus =
               order.dp_status ?? (dpRequired ? 'waiting_availability' : 'not_required');
+            const isM14Regular = isRegularOrderM14Managed(order);
             const canPurchase = canDriverPurchaseProducts({
               order_type: orderType,
               buyer_price_approved_at: order.buyer_price_approved_at,
               dp_required: dpRequired,
               dp_status: dpStatus,
+              address_verification_status: order.address_verification_status,
+              service_area_status: order.service_area_status,
+              service_area_review_status: order.service_area_review_status,
+              routing_status: order.routing_status,
+              routing_provider: order.routing_provider,
+              route_distance_km: order.route_distance_km,
+              total_shipping_fee: order.total_shipping_fee,
             });
+            const purchaseLockReason = getRegularPurchaseLockReason({
+              order_type: orderType,
+              buyer_price_approved_at: order.buyer_price_approved_at,
+              dp_required: dpRequired,
+              dp_status: dpStatus,
+              address_verification_status: order.address_verification_status,
+              service_area_status: order.service_area_status,
+              service_area_review_status: order.service_area_review_status,
+              routing_status: order.routing_status,
+              routing_provider: order.routing_provider,
+              route_distance_km: order.route_distance_km,
+              total_shipping_fee: order.total_shipping_fee,
+            });
+            const canVerifyRegularAddr =
+              isM14Regular &&
+              !isFinished &&
+              !isIssue &&
+              !order.buyer_price_approved_at &&
+              [
+                'driver_assigned',
+                'heading_to_umkm',
+                'checking_availability',
+                'picking_up',
+              ].includes(order.status) &&
+              order.address_verification_status !== 'admin_approved' &&
+              order.address_verification_status !== 'admin_rejected';
+            const deliveryNavUrl = buildExternalNavigationUrl(
+              order.address_verified_latitude ?? order.delivery_latitude,
+              order.address_verified_longitude ?? order.delivery_longitude
+            );
             const finalPaymentDue =
               order.final_payment_due ??
               (dpCalc.finalPaymentDue !== null
@@ -1329,6 +1574,22 @@ export function DriverDashboardPage() {
                       {dpRequired && (
                         <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
                           {DP_STATUS_LABELS[dpStatus]}
+                        </span>
+                      )}
+                      {isM14Regular && order.address_verification_status && (
+                        <span
+                          className={cn(
+                            'rounded-md px-2 py-0.5 text-[11px] font-semibold',
+                            isRegularAddressVerified(order)
+                              ? 'bg-[#E8F0E8] text-[#245C43]'
+                              : order.address_verification_status === 'out_of_area' ||
+                                  order.address_verification_status === 'address_not_found' ||
+                                  order.address_verification_status === 'admin_rejected'
+                                ? 'bg-red-50 text-red-700'
+                                : 'bg-amber-50 text-amber-800'
+                          )}
+                        >
+                          {ADDRESS_VERIFICATION_STATUS_LABELS[order.address_verification_status]}
                         </span>
                       )}
                       <span
@@ -1685,12 +1946,185 @@ export function DriverDashboardPage() {
                         <span>
                           {isJastip
                             ? 'Pembelian terkunci sampai pembeli menyetujui harga aktual dan DP 70% (bila wajib) diverifikasi Admin.'
-                            : 'Pembelian & pengantaran otomatis terkunci jika DP 70% belum diverifikasi Admin.'}
+                            : isM14Regular
+                              ? 'Pembelian terkunci sampai alamat & ongkir terverifikasi, pembeli menyetujui rincian, dan DP 70% (bila wajib) diverifikasi Admin.'
+                              : 'Pembelian & pengantaran otomatis terkunci jika DP 70% belum diverifikasi Admin.'}
                         </span>
                       </p>
                     </div>
                   </div>
                 </div>
+
+                {/* Migration 014: Dedicated Regular-Order Address Verification Box */}
+                {canVerifyRegularAddr && (
+                  <div className="rounded-xl border border-[#245C43]/30 bg-[#F6F9F5] p-4 text-xs space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <p className="flex items-center gap-1.5 font-bold text-[#1D2C24]">
+                          <MapPin className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
+                          <span>Verifikasi Alamat Tujuan &amp; Area Layanan</span>
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[#4A5A50]">
+                          Pin dari pembeli hanya sebagai petunjuk awal. Laporkan hasil pemeriksaan apakah alamat dapat dijangkau &amp; masih dalam area layanan JEKIY.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {deliveryNavUrl && (
+                          <a
+                            href={deliveryNavUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-md border border-[#DCE5DC] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#245C43] hover:bg-[#E8F0E8]"
+                          >
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            <span>Cek Titik Tujuan</span>
+                          </a>
+                        )}
+                        {verifyingAddrOrderId !== order.id && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={isRegularAddressVerified(order) ? 'outline' : 'default'}
+                            onClick={() => handleOpenAddressVerification(order)}
+                          >
+                            {isRegularAddressVerified(order)
+                              ? order.routing_status === 'calculated'
+                                ? 'Ubah Hasil Verifikasi'
+                                : 'Hitung Ulang Rute Backend'
+                              : 'Verifikasi Alamat via Backend'}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#4A5A50] tabular-nums">
+                      <span>
+                        Pin awal pembeli:{' '}
+                        <strong className="text-[#1D2C24]">
+                          {order.delivery_latitude !== null && order.delivery_longitude !== null
+                            ? `${Number(order.delivery_latitude).toFixed(5)}, ${Number(order.delivery_longitude).toFixed(5)}`
+                            : 'Tidak ada koordinat'}
+                        </strong>
+                      </span>
+                      <span>
+                        Rute OSRM Backend:{' '}
+                        <strong className="text-[#1D2C24]">
+                          {order.routing_status === 'calculated' && order.route_distance_km !== null
+                            ? `${formatDistanceKm(Number(order.route_distance_km))} (ongkir ${formatRupiah(order.total_shipping_fee)})`
+                            : order.routing_status === 'failed'
+                              ? 'Gagal — Admin akan meninjau'
+                              : 'Belum dihitung'}
+                        </strong>
+                      </span>
+                    </div>
+
+                    {order.address_verification_status === 'needs_confirmation' && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                        <strong className="font-bold">Perlu Konfirmasi Pembeli / Admin:</strong>{' '}
+                        {order.address_verification_note ||
+                          'Lokasi perangkat atau koordinat tidak dapat diverifikasi otomatis. Pastikan izin GPS perangkat aktif saat mengulang verifikasi.'}
+                      </div>
+                    )}
+
+                    {verifyingAddrOrderId === order.id && (
+                      <div className="space-y-3 border-t border-[#DCE5DC] pt-3">
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block text-[11px] font-semibold text-[#1D2C24]">
+                              Latitude Hasil Pemeriksaan (wajib untuk Dalam Area)
+                            </label>
+                            <Input
+                              type="number"
+                              step="any"
+                              value={addrLatInput}
+                              onChange={(e) => setAddrLatInput(e.target.value)}
+                              placeholder="-6.20000"
+                              className="h-9 bg-white text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[11px] font-semibold text-[#1D2C24]">
+                              Longitude Hasil Pemeriksaan (wajib untuk Dalam Area)
+                            </label>
+                            <Input
+                              type="number"
+                              step="any"
+                              value={addrLngInput}
+                              onChange={(e) => setAddrLngInput(e.target.value)}
+                              placeholder="106.81666"
+                              className="h-9 bg-white text-xs"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold text-[#1D2C24]">
+                            Catatan Verifikasi Alamat (wajib jika di luar area / tidak ditemukan)
+                          </label>
+                          <Input
+                            value={addrNote}
+                            onChange={(e) => setAddrNote(e.target.value)}
+                            placeholder="Contoh: Masuk gang sempit dekat masjid / di luar batas kecamatan..."
+                            className="h-9 bg-white text-xs"
+                          />
+                        </div>
+
+                        <p className="text-[11px] text-[#4A5A50]">
+                          Saat menekan tombol <strong>Terjangkau &amp; Dalam Area</strong>, aplikasi menyertakan GPS perangkat Anda sebagai bukti pendukung di sekitar <strong>alamat tujuan pembeli</strong> (GPS di lokasi UMKM saja tidak cukup) dan memvalidasi seluruh titik jemput + rute resmi di backend.
+                        </p>
+
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={verifyingAddrBusy}
+                            onClick={() => void handleVerifyRegularAddress(order, 'in_area')}
+                          >
+                            {verifyingAddrBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>Terjangkau &amp; Dalam Area</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={verifyingAddrBusy}
+                            onClick={() => void handleVerifyRegularAddress(order, 'out_of_area')}
+                            className="border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Di Luar Area Layanan</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={verifyingAddrBusy}
+                            onClick={() =>
+                              void handleVerifyRegularAddress(order, 'address_not_found')
+                            }
+                            className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                          >
+                            <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Alamat Tidak Ditemukan</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={verifyingAddrBusy}
+                            onClick={() => setVerifyingAddrOrderId(null)}
+                          >
+                            Batal
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Issue banner */}
                 {isIssue && (
@@ -1711,7 +2145,7 @@ export function DriverDashboardPage() {
                   </div>
                 )}
 
-                {/* Lock Banner: Buyer Price Approval (Jastip) or DP Verification */}
+                {/* Lock Banner: Buyer Price Approval (Jastip), M14 Regular Gate, or DP Verification */}
                 {!isFinished && !isIssue && isJastip && !order.buyer_price_approved_at && hasConfirmedActualPrice && (
                   <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
                     <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1726,7 +2160,17 @@ export function DriverDashboardPage() {
                   </div>
                 )}
 
-                {!isFinished && !isIssue && dpRequired && dpStatus !== 'verified' && (
+                {!isFinished && !isIssue && isM14Regular && !canPurchase && purchaseLockReason && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+                    <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <div>
+                      <p className="font-bold">Pembelian &amp; Pengantaran Terkunci Sementara</p>
+                      <p className="mt-0.5">{purchaseLockReason}</p>
+                    </div>
+                  </div>
+                )}
+
+                {!isFinished && !isIssue && !isM14Regular && dpRequired && dpStatus !== 'verified' && (
                   <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
                     <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                     <div>

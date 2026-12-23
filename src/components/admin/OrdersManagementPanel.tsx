@@ -5,6 +5,7 @@ import {
   Bell,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
   Clock,
   CreditCard,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   MessageCircle,
   Package,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Store,
   Truck,
@@ -44,6 +46,12 @@ import {
   isExceptionOrder,
   isOrderConfirmedStatus,
 } from '@/src/lib/orderStatus';
+import {
+  ADDRESS_VERIFICATION_OUTCOME_LABELS,
+  ADDRESS_VERIFICATION_STATUS_LABELS,
+  isRegularAddressVerified,
+  isRegularOrderM14Managed,
+} from '@/src/lib/regularAddressVerification';
 import { buildExternalNavigationUrl, buildOsmViewUrl } from '@/src/lib/serviceArea';
 import {
   buildCustomerConfirmationWhatsAppUrl,
@@ -55,6 +63,7 @@ import {
 import { supabase } from '@/src/lib/supabase';
 import { cn } from '@/src/lib/utils';
 import {
+  fetchServiceAreas,
   getJastipAssetSignedUrl,
   reviewJastipServiceAreaAsAdmin,
 } from '@/src/services/jastipService';
@@ -63,6 +72,7 @@ import {
   confirmOrderShippingAsAdmin,
   dispatchOrderToNearestDriver,
   fetchAdminNotifications,
+  fetchOrderAddressVerificationLogs,
   fetchOrderDpVerificationLogs,
   getDpProofSignedUrl,
   markAdminNotificationRead,
@@ -70,11 +80,14 @@ import {
   recordOrderActivityLog,
   recordOrderCommunicationLog,
   resolveOrderIssueAsAdmin,
+  reviewRegularOrderAreaAsAdmin,
   updateDriverWaNotificationStatusAsAdmin,
   updateOrderAsAdmin,
   updateOrderWhatsAppStatusAsAdmin,
   verifyOrderDpAsAdmin,
+  type AddressVerificationLogsQueryResult,
   type AdminNotificationsQueryResult,
+  type AdminRegularAreaReviewDecision,
   type CommunicationLogsQueryResult,
   type DpVerificationLogsQueryResult,
   type DriverAvailabilityQueryResult,
@@ -86,6 +99,7 @@ import type {
   DriverAvailabilityStatus,
   JastipItemAvailabilityStatus,
   OrderActivityLogRow,
+  OrderAddressVerificationLogRow,
   OrderAssignmentRow,
   OrderCommunicationEventType,
   OrderCommunicationLogRow,
@@ -96,6 +110,7 @@ import type {
   PaymentStatus,
   ProfileRow,
   RoutingStatus,
+  ServiceAreaRow,
   SettlementStatus,
   WhatsAppConfirmationStatus,
 } from '@/src/types';
@@ -126,7 +141,7 @@ const COMM_EVENT_LABELS: Record<OrderCommunicationEventType, string> = {
 
 const PAYMENT_STATUS_LABELS: Record<PaymentStatus, string> = {
   unpaid: 'Belum Dibayar',
-  paid: 'Sudah Dibayar',
+  paid: 'Lunas',
   refunded: 'Dikembalikan',
 };
 
@@ -134,6 +149,130 @@ const SETTLEMENT_STATUS_LABELS: Record<SettlementStatus, string> = {
   pending: 'Belum Settle',
   settled: 'Sudah Settle',
 };
+
+function getPaymentBadgeClass(status: PaymentStatus): string {
+  switch (status) {
+    case 'paid':
+      return 'border border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]';
+    case 'refunded':
+      return 'border border-red-200 bg-red-50 text-red-800';
+    default:
+      return 'border border-amber-300 bg-amber-50 text-amber-900';
+  }
+}
+
+function getSettlementBadgeClass(status: SettlementStatus): string {
+  return status === 'settled'
+    ? 'border border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]'
+    : 'border border-amber-300 bg-amber-50 text-amber-900';
+}
+
+function getWhatsAppBadgeClass(status: WhatsAppConfirmationStatus): string {
+  if (status === 'sent_confirmed') {
+    return 'border border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]';
+  }
+  if (status === 'whatsapp_opened') {
+    return 'border border-amber-300 bg-amber-50 text-amber-900';
+  }
+  return 'border border-[#C9D4CB] bg-[#F4F6F4] text-[#3E4F45]';
+}
+
+function getOrderStatusPillBorder(status: OrderLifecycleStatus): string {
+  switch (status) {
+    case 'completed':
+    case 'dp_verified':
+      return 'border border-[#9BC0A4]';
+    case 'issue_reported':
+    case 'cancelled':
+      return 'border border-red-200';
+    case 'waiting_driver':
+    case 'awaiting_area_approval':
+    case 'awaiting_price_confirmation':
+    case 'awaiting_dp_payment':
+    case 'dp_pending_verification':
+    case 'awaiting_admin_confirmation':
+      return 'border border-amber-300';
+    default:
+      return 'border border-sky-200';
+  }
+}
+
+type AccordionSectionKey =
+  | 'products'
+  | 'stops'
+  | 'shipping'
+  | 'whatsapp'
+  | 'verification'
+  | 'timeline'
+  | 'admin_actions';
+
+function OrderAccordionSection({
+  title,
+  icon,
+  meta,
+  metaTone = 'neutral',
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  meta?: string;
+  metaTone?: 'neutral' | 'success' | 'warning' | 'danger' | 'info';
+  open: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}) {
+  const metaCls =
+    metaTone === 'success'
+      ? 'border border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]'
+      : metaTone === 'warning'
+        ? 'border border-amber-300 bg-amber-50 text-amber-900'
+        : metaTone === 'danger'
+          ? 'border border-red-200 bg-red-50 text-red-800'
+          : metaTone === 'info'
+            ? 'border border-sky-200 bg-sky-50 text-sky-900'
+            : 'border border-[#D0DAD1] bg-white text-[#3E4F45]';
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-[#DCE5DC] bg-white">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={open}
+        className={cn(
+          'flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors cursor-pointer sm:px-4',
+          open ? 'bg-[#F8F5EC] border-b border-[#DCE5DC]' : 'bg-white hover:bg-[#F8F5EC]/70'
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-2 text-xs font-bold text-[#26352C]">
+          <span className="shrink-0 text-[#245C43]">{icon}</span>
+          <span className="truncate">{title}</span>
+        </span>
+        <span className="flex shrink-0 items-center gap-2">
+          {meta && (
+            <span
+              className={cn(
+                'hidden rounded-md px-2 py-0.5 text-[10px] font-bold sm:inline-flex',
+                metaCls
+              )}
+            >
+              {meta}
+            </span>
+          )}
+          <ChevronDown
+            className={cn(
+              'h-4 w-4 text-[#4A5A50] transition-transform duration-150',
+              open && 'rotate-180 text-[#245C43]'
+            )}
+            aria-hidden="true"
+          />
+        </span>
+      </button>
+      {open && <div className="p-3.5 sm:p-4">{children}</div>}
+    </div>
+  );
+}
 
 const ROUTING_STATUS_LABELS: Record<RoutingStatus, string> = {
   calculated: 'Rute Dihitung',
@@ -206,6 +345,9 @@ function OrderEditorCard({
   activityLogsTableAvailable,
   dpLogs,
   dpLogsTableAvailable,
+  addrVerifLogs,
+  addrVerifLogsTableAvailable,
+  serviceAreas,
   availabilityByDriverId,
   availabilityTableAvailable,
   drivers,
@@ -226,6 +368,9 @@ function OrderEditorCard({
   activityLogsTableAvailable: boolean;
   dpLogs: OrderDpVerificationLogRow[];
   dpLogsTableAvailable: boolean;
+  addrVerifLogs: OrderAddressVerificationLogRow[];
+  addrVerifLogsTableAvailable: boolean;
+  serviceAreas: ServiceAreaRow[];
   availabilityByDriverId: Record<string, DriverAvailabilityStatus>;
   availabilityTableAvailable: boolean;
   drivers: ProfileRow[];
@@ -263,6 +408,15 @@ function OrderEditorCard({
   const [reviewingArea, setReviewingArea] = useState(false);
   const [areaReviewNote, setAreaReviewNote] = useState('');
   const [showAreaRejectForm, setShowAreaRejectForm] = useState(false);
+  const [reviewingRegArea, setReviewingRegArea] = useState(false);
+  const [regReviewNote, setRegReviewNote] = useState('');
+  const [regSelectedAreaId, setRegSelectedAreaId] = useState(
+    order.service_area_id ?? ''
+  );
+  const [regVerifiedDistanceInput, setRegVerifiedDistanceInput] = useState(
+    order.route_distance_km !== null ? String(order.route_distance_km) : ''
+  );
+  const [showRegRejectForm, setShowRegRejectForm] = useState(false);
   const [resolvingIssue, setResolvingIssue] = useState(false);
   const [resolveTargetStatus, setResolveTargetStatus] = useState<
     | 'waiting_driver'
@@ -281,6 +435,25 @@ function OrderEditorCard({
   const [waColumnMissing, setWaColumnMissing] = useState(false);
   const [driverWaColumnMissing, setDriverWaColumnMissing] = useState(false);
   const [localWaWarning, setLocalWaWarning] = useState<string | null>(null);
+  const [detailExpanded, setDetailExpanded] = useState(false);
+  const [openSections, setOpenSections] = useState<Record<AccordionSectionKey, boolean>>({
+    products: false,
+    stops: false,
+    shipping: false,
+    whatsapp: false,
+    verification: false,
+    timeline: false,
+    admin_actions: false,
+  });
+
+  const toggleSection = (key: AccordionSectionKey) => {
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const openSpecificSection = (key: AccordionSectionKey) => {
+    setDetailExpanded(true);
+    setOpenSections((prev) => ({ ...prev, [key]: true }));
+  };
 
   // Synchronous mutex to prevent duplicate requests from rapid double-clicks
   const actionLockRef = useRef(false);
@@ -305,6 +478,7 @@ function OrderEditorCard({
 
   const orderType: OrderType = order.order_type ?? 'regular';
   const isJastip = orderType === 'custom_jastip';
+  const isM14Regular = isRegularOrderM14Managed(order);
   const isOrderConfirmed = isOrderConfirmedStatus(order);
   const isLegacyAwaitingAdmin = order.status === 'awaiting_admin_confirmation';
   const isOrderFinished = order.status === 'completed' || order.status === 'cancelled';
@@ -365,6 +539,58 @@ function OrderEditorCard({
       onError(err instanceof Error ? err.message : 'Gagal meninjau area layanan.');
     } finally {
       setReviewingArea(false);
+      actionLockRef.current = false;
+    }
+  };
+
+  const handleReviewRegularArea = async (decision: AdminRegularAreaReviewDecision) => {
+    if (actionLockRef.current) return;
+    if (!regReviewNote.trim()) {
+      onError('Catatan keputusan Admin wajib diisi untuk jejak audit.');
+      return;
+    }
+    if (decision === 'update_service_area' && !regSelectedAreaId) {
+      onError('Pilih area layanan aktif terlebih dahulu.');
+      return;
+    }
+    let parsedDist: number | null = null;
+    if (regVerifiedDistanceInput.trim() !== '') {
+      const n = Number(regVerifiedDistanceInput);
+      if (!Number.isFinite(n) || n <= 0 || n > 500) {
+        onError('Jarak terverifikasi harus berupa angka antara 0 dan 500 km.');
+        return;
+      }
+      parsedDist = n;
+    }
+
+    actionLockRef.current = true;
+    setReviewingRegArea(true);
+    try {
+      const updated = await reviewRegularOrderAreaAsAdmin({
+        orderId: order.id,
+        decision,
+        note: regReviewNote.trim(),
+        verifiedDistanceKm: parsedDist,
+        serviceAreaId: decision === 'update_service_area' ? regSelectedAreaId : null,
+      });
+      setShowRegRejectForm(false);
+      setRegReviewNote('');
+      const msg =
+        decision === 'reject'
+          ? `Pesanan reguler ${order.order_code} ditolak karena area/alamat dan telah dibatalkan.`
+          : decision === 'update_service_area'
+            ? `Area layanan ${order.order_code} diperbarui & disetujui (${ORDER_STATUS_LABELS[updated.status]}).`
+            : `Pengecualian area ${order.order_code} disetujui (${ORDER_STATUS_LABELS[updated.status]}).`;
+      onFeedback(msg);
+      await onUpdated();
+    } catch (err) {
+      onError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal memproses tinjauan area layanan pesanan reguler.'
+      );
+    } finally {
+      setReviewingRegArea(false);
       actionLockRef.current = false;
     }
   };
@@ -946,13 +1172,87 @@ function OrderEditorCard({
     return ORDER_STATUS_SELECT_OPTIONS;
   }, [order.status]);
 
+  const hasItemSubtotalMismatch =
+    !isJastip && order.order_items.length === 0 && authoritativeSubtotal > 0;
+
+  const assignedDriverName = order.driver_id
+    ? resolveProfileLabel(order.driver_id, profilesById)
+    : null;
+
+  const driverStatusSummary = useMemo(() => {
+    if (order.status === 'awaiting_driver_acceptance') {
+      return {
+        label: 'Ditawarkan',
+        toneClass: 'border border-sky-200 bg-sky-50 text-sky-900',
+      };
+    }
+    if (order.status === 'waiting_driver' && order.dispatch_status === 'waiting_driver') {
+      return {
+        label: 'Antrean (Tidak ada)',
+        toneClass: 'border border-amber-300 bg-amber-50 text-amber-900',
+      };
+    }
+    if (order.status === 'waiting_driver') {
+      return {
+        label: 'Mencari driver',
+        toneClass: 'border border-amber-300 bg-amber-50 text-amber-900',
+      };
+    }
+    if (order.driver_id) {
+      return {
+        label: order.status === 'completed' ? 'Selesai' : 'Aktif bertugas',
+        toneClass: 'border border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]',
+      };
+    }
+    return {
+      label: 'Belum ditugaskan',
+      toneClass: 'border border-[#C9D4CB] bg-[#F4F6F4] text-[#3E4F45]',
+    };
+  }, [order.dispatch_status, order.driver_id, order.status]);
+
+  const createdAtDate = new Date(order.created_at);
+  const createdAtLabel = createdAtDate.toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  const waMetaTone: 'success' | 'warning' | 'neutral' =
+    effectiveWaStatus === 'sent_confirmed'
+      ? 'success'
+      : effectiveWaStatus === 'whatsapp_opened'
+        ? 'warning'
+        : 'neutral';
+
+  const shortWaLabel =
+    effectiveWaStatus === 'sent_confirmed'
+      ? 'Terkirim'
+      : effectiveWaStatus === 'whatsapp_opened'
+        ? 'Dibuka'
+        : 'Belum dikirim';
+
+  const cardAccentBorder =
+    order.status === 'issue_reported'
+      ? 'border-red-300'
+      : isLegacyAwaitingAdmin ||
+          order.status === 'awaiting_area_approval' ||
+          dpStatus === 'pending_verification' ||
+          (order.status === 'waiting_driver' && order.dispatch_status === 'waiting_driver')
+        ? 'border-amber-300'
+        : order.status === 'completed'
+          ? 'border-[#9BC0A4]'
+          : 'border-[#DCE5DC]';
+
   return (
-    <Card className="p-5 sm:p-6">
-      {/* Header */}
-      <div className="flex flex-col gap-3 border-b border-[#DCE5DC] pb-4 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[#788278]">
-            <span className="font-mono font-bold text-[#245C43]">
+    <Card className={cn('overflow-hidden p-0 transition-shadow hover:shadow-sm', cardAccentBorder)}>
+      {/* Compact Summary Card (Default View) */}
+      <div className="p-4 sm:p-5 space-y-3.5 bg-white">
+        {/* Row 1: Order Code, Type, Status, Date */}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-mono text-sm font-extrabold tracking-tight text-[#245C43]">
               {order.order_code}
             </span>
             <span
@@ -960,7 +1260,7 @@ function OrderEditorCard({
                 'rounded-md px-2 py-0.5 text-[11px] font-bold',
                 isJastip
                   ? 'bg-[#245C43] text-white'
-                  : 'bg-[#E8F0E8] text-[#245C43]'
+                  : 'border border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]'
               )}
             >
               {ORDER_TYPE_LABELS[orderType]}
@@ -968,25 +1268,26 @@ function OrderEditorCard({
             <span
               className={cn(
                 'rounded-md px-2 py-0.5 text-[11px] font-bold',
-                getStatusBadgeClass(order.status)
+                getStatusBadgeClass(order.status),
+                getOrderStatusPillBorder(order.status)
               )}
             >
               {ORDER_STATUS_LABELS[order.status]}
             </span>
             {isJastip && order.service_area_status === 'inside' && (
-              <span className="rounded-md bg-[#E8F0E8] px-2 py-0.5 text-[11px] font-semibold text-[#245C43]">
+              <span className="rounded-md border border-[#B8D4BE] bg-[#E8F0E8] px-2 py-0.5 text-[11px] font-semibold text-[#1D4E37]">
                 Dalam Area{order.service_area_name_snapshot ? `: ${order.service_area_name_snapshot}` : ''}
               </span>
             )}
             {isJastip && order.service_area_status === 'outside' && (
               <span
                 className={cn(
-                  'rounded-md px-2 py-0.5 text-[11px] font-semibold',
+                  'rounded-md border px-2 py-0.5 text-[11px] font-semibold',
                   order.service_area_review_status === 'approved'
-                    ? 'bg-[#E8F0E8] text-[#245C43]'
+                    ? 'border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]'
                     : order.service_area_review_status === 'rejected'
-                      ? 'bg-red-50 text-red-700'
-                      : 'bg-amber-100 text-amber-900'
+                      ? 'border-red-200 bg-red-50 text-red-800'
+                      : 'border-amber-300 bg-amber-100 text-amber-950'
                 )}
               >
                 {order.service_area_review_status === 'approved'
@@ -996,395 +1297,576 @@ function OrderEditorCard({
                     : 'Luar Area — Perlu Tinjauan'}
               </span>
             )}
-            {dpRequired && (
-              <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                {DP_STATUS_LABELS[dpStatus]}
+            {isM14Regular && order.address_verification_status && (
+              <span
+                className={cn(
+                  'rounded-md border px-2 py-0.5 text-[11px] font-semibold',
+                  isRegularAddressVerified(order)
+                    ? 'border-[#B8D4BE] bg-[#E8F0E8] text-[#1D4E37]'
+                    : order.address_verification_status === 'out_of_area' ||
+                        order.address_verification_status === 'address_not_found' ||
+                        order.address_verification_status === 'admin_rejected'
+                      ? 'border-red-200 bg-red-50 text-red-800'
+                      : 'border-amber-300 bg-amber-50 text-amber-900'
+                )}
+              >
+                {ADDRESS_VERIFICATION_STATUS_LABELS[order.address_verification_status]}
               </span>
             )}
-            {order.dispatch_status && (
-              <span className="text-[11px] font-medium text-[#5B8C68]">
-                · {DISPATCH_STATUS_LABELS[order.dispatch_status]}
-                {(order.dispatch_attempt_count ?? 0) > 0
-                  ? ` (${order.dispatch_attempt_count}×)`
-                  : ''}
+            {dpStatus === 'pending_verification' && (
+              <span className="rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                Verifikasi DP
+              </span>
+            )}
+            {hasItemSubtotalMismatch && (
+              <span
+                title="Subtotal produk > Rp0 tetapi tidak ada baris item pada order_items"
+                className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900"
+              >
+                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>0 item tercatat</span>
               </span>
             )}
           </div>
-          <h3 className="mt-1 font-display text-base font-bold text-[#26352C]">
-            {order.customer_name}
-            <span className="ml-2 text-xs font-normal text-[#788278] tabular-nums">
-              {order.customer_phone || 'No. WA belum diisi'}
+
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#4A5A50] shrink-0 sm:justify-end">
+            <span className="font-medium tabular-nums">{createdAtLabel}</span>
+            <span className="text-[#C9D4CB]" aria-hidden="true">•</span>
+            <span className="font-semibold text-[#26352C]">
+              {ROUTING_STATUS_LABELS[order.routing_status]}
             </span>
-          </h3>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
-            {phoneValidation.valid ? (
-              <span className="inline-flex items-center gap-1 font-medium text-[#245C43]">
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                WA Valid (+{phoneValidation.normalized})
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 font-medium text-[#8F5B00]">
-                <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                {phoneValidation.message}
-              </span>
-            )}
           </div>
-          <p className="mt-1.5 flex items-start gap-1.5 text-xs text-[#788278]">
-            <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#5B8C68]" aria-hidden="true" />
-            <span>{order.delivery_address}</span>
-          </p>
         </div>
 
-        <div className="text-left sm:text-right text-xs text-[#788278] shrink-0 space-y-1">
-          <p className="tabular-nums">
-            Dibuat: {new Date(order.created_at).toLocaleString('id-ID')}
-          </p>
-          <p className="font-semibold text-[#26352C]">
-            {ROUTING_STATUS_LABELS[order.routing_status]}
-          </p>
-          {order.shipping_confirmed_at && (
-            <p className="text-[11px] text-[#245C43] tabular-nums">
-              Dikonfirmasi: {new Date(order.shipping_confirmed_at).toLocaleString('id-ID')}
-              <br />
-              Oleh: {resolveProfileLabel(order.shipping_confirmed_by, profilesById)}
+        {/* Row 2: Customer Identity, Phone & Concise Address */}
+        <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <h3 className="font-display text-base font-bold text-[#26352C]">
+                {order.customer_name}
+              </h3>
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#3E4F45] tabular-nums">
+                <MessageCircle className="h-3.5 w-3.5 text-[#5B8C68]" aria-hidden="true" />
+                {order.customer_phone || 'No. WA belum diisi'}
+              </span>
+              {phoneValidation.valid ? (
+                <span className="inline-flex items-center gap-1 rounded bg-[#E8F0E8] px-1.5 py-0.5 text-[10px] font-bold text-[#1D4E37]">
+                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                  WA Valid
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 border border-amber-300">
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  Cek No. WA
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 flex items-center gap-1.5 text-xs text-[#4A5A50]">
+              <MapPin className="h-3.5 w-3.5 shrink-0 text-[#5B8C68]" aria-hidden="true" />
+              <span className="truncate">{order.delivery_address}</span>
             </p>
-          )}
-        </div>
-      </div>
-
-      {/* Legacy awaiting_admin_confirmation alert (should not happen under auto-dispatch) */}
-      {isLegacyAwaitingAdmin && (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-amber-400 bg-amber-50 p-3.5 text-xs text-amber-950">
-          <div className="flex items-start gap-2">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-            <div>
-              <p className="font-bold">
-                Pesanan Tertahan di Status Legacy (Menunggu Konfirmasi Admin)
-              </p>
-              <p className="mt-0.5 text-[11px] leading-relaxed">
-                Pesanan reguler seharusnya langsung masuk auto-dispatch tanpa konfirmasi Admin. Klik tombol di kanan untuk langsung menjalankan pencarian driver terdekat, dan pastikan migration 011 &amp; 012 aktif di Supabase.
-              </p>
-            </div>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            disabled={redispatching}
-            onClick={() => void handleAutoRedispatch()}
-          >
-            {redispatching ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>Jalankan Auto-Dispatch Sekarang</span>
-          </Button>
         </div>
-      )}
 
-      {/* Passive status banner while auto-dispatch is actively offering to nearest driver */}
-      {order.status === 'awaiting_driver_acceptance' && (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/80 p-3 text-xs text-sky-900">
-          <div className="flex items-start gap-2">
-            <Clock className="mt-0.5 h-4 w-4 shrink-0 text-sky-700" aria-hidden="true" />
-            <div>
-              <p className="font-bold">
-                Sedang Ditawarkan Otomatis ke Driver Terdekat
-              </p>
-              <p className="mt-0.5 text-[11px]">
-                Admin tidak perlu mengonfirmasi atau menugaskan manual. Jika driver menolak atau melewati batas waktu, sistem otomatis menawarkan ke driver berikutnya.
-              </p>
-            </div>
-          </div>
-          {order.dispatch_offer_expires_at && (
-            <span className="text-[11px] font-semibold tabular-nums text-sky-800">
-              Batas respons: {new Date(order.dispatch_offer_expires_at).toLocaleTimeString('id-ID')}
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* No-driver queue banner */}
-      {order.status === 'waiting_driver' && order.dispatch_status === 'waiting_driver' && (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/70 p-3.5 text-xs text-amber-900">
-          <div className="flex items-start gap-2">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <div>
-              <p className="font-bold">Belum Ada Driver Tersedia — Pesanan Masuk Antrean</p>
-              <p className="mt-0.5 text-[11px]">
-                Sistem telah mencoba mencari driver otomatis
-                {(order.dispatch_attempt_count ?? 0) > 0
-                  ? ` (${order.dispatch_attempt_count} percobaan)`
-                  : ''}{' '}
-                namun belum ada yang online &amp; tersedia. Coba cari ulang otomatis atau tugaskan driver manual sebagai cadangan.
-              </p>
-            </div>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={redispatching}
-            onClick={() => void handleAutoRedispatch()}
-            className="border-amber-400 bg-white text-amber-900 hover:bg-amber-100"
-          >
-            {redispatching ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>Cari Driver Otomatis</span>
-          </Button>
-        </div>
-      )}
-
-      {/* Out-of-Area Jastip Service Area Review Controls */}
-      {isJastip && order.status === 'awaiting_area_approval' && (
-        <div className="mt-4 rounded-xl border-2 border-amber-300 bg-amber-50/70 p-4 text-xs space-y-3">
-          <div className="flex items-start gap-2 text-amber-900">
-            <MapPin className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <div>
-              <p className="font-bold">
-                Tinjau Area Layanan — Lokasi Belanja di Luar Wilayah Aktif
-              </p>
-              <p className="mt-0.5">
-                {order.pickup_place_name || 'Lokasi Pilihan Peta'} — {order.pickup_address || 'Alamat belum tercatat'}
-              </p>
-              <p className="mt-0.5 text-[11px]">
-                Setujui untuk langsung menjalankan pencarian driver terdekat otomatis, atau tolak dengan alasan jelas.
-              </p>
-            </div>
-          </div>
-
-          <Input
-            value={areaReviewNote}
-            onChange={(e) => setAreaReviewNote(e.target.value)}
-            placeholder="Catatan tinjauan Admin (wajib jika menolak)..."
-            className="h-9 bg-white text-xs"
-          />
-
-          {showAreaRejectForm ? (
-            <div className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={reviewingArea || !areaReviewNote.trim()}
-                onClick={() => void handleReviewServiceArea('reject')}
-                className="border-red-300 bg-red-600 text-white hover:bg-red-700 hover:text-white"
-              >
-                {reviewingArea ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>Konfirmasi Tolak Permintaan</span>
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => setShowAreaRejectForm(false)}
-              >
-                Batal
-              </Button>
-            </div>
-          ) : (
-            <div className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                size="sm"
-                disabled={reviewingArea}
-                onClick={() => void handleReviewServiceArea('approve')}
-              >
-                {reviewingArea ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>Setujui &amp; Cari Driver</span>
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={reviewingArea}
-                onClick={() => setShowAreaRejectForm(true)}
-                className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800"
-              >
-                Tolak Area
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Issue alert & Admin resolution controls */}
-      {order.status === 'issue_reported' && (
-        <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4 text-xs space-y-3">
-          <div className="flex items-start gap-2 text-red-900">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <div>
-              <p className="font-bold">
-                Kendala Dilaporkan:{' '}
-                {order.issue_category
-                  ? ISSUE_CATEGORY_LABELS[order.issue_category]
-                  : 'Kendala operasional'}
-              </p>
-              {order.issue_description && <p className="mt-0.5">{order.issue_description}</p>}
-            </div>
-          </div>
-
-          <div className="grid gap-2 sm:grid-cols-3">
-            <select
-              value={resolveTargetStatus}
-              onChange={(e) =>
-                setResolveTargetStatus(
-                  e.target.value as
-                    | 'waiting_driver'
-                    | 'awaiting_area_approval'
-                    | 'driver_assigned'
-                    | 'checking_availability'
-                    | 'awaiting_price_confirmation'
-                    | 'awaiting_dp_payment'
-                    | 'cancelled'
-                )
-              }
-              className="h-9 rounded-lg border border-red-200 bg-white px-2.5 text-xs text-[#26352C]"
+        {/* Row 3: Compact Horizontal Summary Metrics Grid */}
+        <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/75 p-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold text-[#4A5A50]">Status Driver</p>
+            <p className="mt-0.5 truncate text-xs font-bold text-[#26352C]">
+              {assignedDriverName ?? 'Belum ada'}
+            </p>
+            <span
+              className={cn(
+                'mt-1 inline-flex rounded px-1.5 py-0.5 text-[10px] font-bold',
+                driverStatusSummary.toneClass
+              )}
             >
-              <option value="waiting_driver">Cari Driver Ulang</option>
-              <option value="awaiting_area_approval">Tinjau Ulang Area Layanan</option>
-              <option value="driver_assigned">Lanjutkan dengan Driver</option>
-              <option value="checking_availability">Cek Ulang Ketersediaan</option>
-              <option value="awaiting_price_confirmation">Minta Ulang Persetujuan Harga</option>
-              <option value="awaiting_dp_payment">Minta Ulang Pembayaran DP</option>
-              <option value="cancelled">Batalkan Pesanan</option>
-            </select>
-            <Input
-              value={resolveNote}
-              onChange={(e) => setResolveNote(e.target.value)}
-              placeholder="Catatan solusi / tindak lanjut Admin (wajib)..."
-              className="h-9 bg-white text-xs sm:col-span-2"
-            />
-          </div>
-
-          <Button
-            type="button"
-            size="sm"
-            disabled={resolvingIssue || !resolveNote.trim()}
-            onClick={() => void handleResolveIssue()}
-          >
-            {resolvingIssue ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>Selesaikan Kendala</span>
-          </Button>
-        </div>
-      )}
-
-      {/* DP 70% Verification Box */}
-      <div className="mt-4 rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/75 p-4 text-xs space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="flex items-center gap-1.5 font-bold text-[#26352C]">
-            <CreditCard className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
-            <span>
-              {dpRequired ? 'Verifikasi DP 70% (Barang/Produk Saja)' : 'Pembayaran Tanpa DP'}
-            </span>
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            {order.purchase_receipt_storage_path && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  onOpenJastipPreview(
-                    order.purchase_receipt_storage_path!,
-                    `Bukti Belanja ${order.order_code}`,
-                    order.purchase_receipt_mime_type
-                  )
-                }
-              >
-                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Lihat Bukti Belanja</span>
-              </Button>
-            )}
-            <span className="font-semibold text-[#245C43]">
-              Cek Produk: {PRODUCT_AVAILABILITY_LABELS[availabilityStatus]}
+              {driverStatusSummary.label}
             </span>
           </div>
-        </div>
 
-        <div
-          className={cn(
-            'grid gap-2 tabular-nums',
-            isJastip ? 'sm:grid-cols-5' : 'sm:grid-cols-4'
-          )}
-        >
-          <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
-            <p className="text-[10px] text-[#788278]">
-              {isJastip ? 'Harga Barang Aktual' : 'Subtotal Produk'}
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold text-[#4A5A50]">
+              {isJastip ? 'Barang Aktual' : 'Total Produk'}
             </p>
-            <p className="font-bold text-[#26352C]">
+            <p className="mt-0.5 text-sm font-bold text-[#26352C] tabular-nums">
               {isJastip && !hasConfirmedActualPrice
                 ? 'Menunggu cek'
                 : formatRupiah(authoritativeSubtotal)}
             </p>
-          </div>
-          {isJastip && (
-            <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
-              <p className="text-[10px] text-[#788278]">Biaya Jastip</p>
-              <p className="font-bold text-[#26352C]">
-                {jastipFeeValue !== null
-                  ? formatRupiah(jastipFeeValue)
-                  : 'Belum diatur'}
-              </p>
-            </div>
-          )}
-          <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
-            <p className="text-[10px] text-[#788278]">DP 70%</p>
-            <p className="font-bold text-[#245C43]">
-              {dpRequired ? formatRupiah(dpAmount) : 'Tidak wajib'}
+            <p className="text-[10px] font-medium text-[#4A5A50] tabular-nums">
+              {isJastip
+                ? `${jastipItems.length} item titipan`
+                : `${order.order_items.length} item menu`}
             </p>
           </div>
-          <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
-            <p className="text-[10px] text-[#788278]">Sisa Barang (30%)</p>
-            <p className="font-bold text-[#26352C]">{formatRupiah(remainingProduct)}</p>
+
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold text-[#4A5A50]">Ongkir</p>
+            <p className="mt-0.5 text-sm font-bold text-[#26352C] tabular-nums">
+              {formatRupiah(order.total_shipping_fee)}
+            </p>
+            <p className="text-[10px] font-medium text-[#4A5A50] tabular-nums">
+              {order.route_distance_km !== null
+                ? formatDistanceKm(Number(order.route_distance_km))
+                : 'Jarak belum ada'}
+            </p>
           </div>
-          <div className="rounded-lg border border-[#5B8C68]/40 bg-[#E8F0E8]/60 p-2.5">
-            <p className="text-[10px] text-[#245C43]">Pembayaran Akhir</p>
-            <p className="font-extrabold text-[#245C43]">
+
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold text-[#4A5A50]">Total Bayar</p>
+            <p className="mt-0.5 text-sm font-extrabold text-[#245C43] tabular-nums">
               {isJastip && !hasConfirmedActualPrice
-                ? 'Menunggu cek'
-                : formatRupiah(finalPaymentDue)}
+                ? formatRupiah(order.total_shipping_fee)
+                : formatRupiah(order.total_estimated_payment)}
+            </p>
+            <p className="text-[10px] font-medium text-[#4A5A50]">
+              {isJastip && !hasConfirmedActualPrice ? 'Baru ongkir' : dpRequired ? 'Termasuk DP 70%' : 'Tanpa DP'}
+            </p>
+          </div>
+
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold text-[#4A5A50]">Pembayaran</p>
+            <span
+              className={cn(
+                'mt-1 inline-flex rounded-md px-2 py-0.5 text-[11px] font-bold',
+                getPaymentBadgeClass(order.payment_status)
+              )}
+            >
+              {PAYMENT_STATUS_LABELS[order.payment_status]}
+            </span>
+            {dpRequired && (
+              <p className="mt-0.5 truncate text-[10px] font-medium text-[#4A5A50]">
+                {DP_STATUS_LABELS[dpStatus]}
+              </p>
+            )}
+          </div>
+
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold text-[#4A5A50]">Settlement</p>
+            <span
+              className={cn(
+                'mt-1 inline-flex rounded-md px-2 py-0.5 text-[11px] font-bold',
+                getSettlementBadgeClass(order.settlement_status)
+              )}
+            >
+              {SETTLEMENT_STATUS_LABELS[order.settlement_status]}
+            </span>
+            <p className="mt-0.5 text-[10px] font-medium text-[#4A5A50] tabular-nums">
+              {order.dispatch_status ? DISPATCH_STATUS_LABELS[order.dispatch_status] : '—'}
             </p>
           </div>
         </div>
 
-        {dpRequired && (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-[11px] text-[#788278] space-y-0.5">
-              <p>
-                Status DP:{' '}
-                <strong className="text-[#26352C]">{DP_STATUS_LABELS[dpStatus]}</strong>
-                {order.dp_payment_method
-                  ? ` · ${DP_PAYMENT_METHOD_LABELS[order.dp_payment_method]}`
-                  : ''}
-              </p>
-              {order.dp_buyer_note && <p>Catatan pembeli: {order.dp_buyer_note}</p>}
-              {order.dp_verified_at && (
-                <p className="text-[#245C43]">
-                  Diverifikasi {new Date(order.dp_verified_at).toLocaleString('id-ID')} oleh{' '}
-                  {resolveProfileLabel(order.dp_verified_by, profilesById)}
+        {/* Urgent Action Alerts (Always visible when Admin action is genuinely required) */}
+        {isLegacyAwaitingAdmin && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-amber-400 bg-amber-50 p-3.5 text-xs text-amber-950">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div>
+                <p className="font-bold">
+                  Pesanan Tertahan di Status Legacy (Menunggu Konfirmasi Admin)
                 </p>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-amber-900">
+                  Pesanan reguler seharusnya langsung masuk auto-dispatch tanpa konfirmasi Admin. Klik tombol di kanan untuk menjalankan pencarian driver terdekat.
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={redispatching}
+              onClick={() => void handleAutoRedispatch()}
+            >
+              {redispatching ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              {order.dp_rejection_reason && (
-                <p className="text-red-700">Alasan tolak: {order.dp_rejection_reason}</p>
-              )}
+              <span>Jalankan Auto-Dispatch Sekarang</span>
+            </Button>
+          </div>
+        )}
+
+        {order.status === 'awaiting_driver_acceptance' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-950">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <Clock className="h-3.5 w-3.5 shrink-0 text-sky-700" aria-hidden="true" />
+              Sedang ditawarkan otomatis ke driver terdekat
+            </span>
+            {order.dispatch_offer_expires_at && (
+              <span className="text-[11px] font-bold tabular-nums text-sky-900">
+                Batas respons: {new Date(order.dispatch_offer_expires_at).toLocaleTimeString('id-ID')}
+              </span>
+            )}
+          </div>
+        )}
+
+        {order.status === 'waiting_driver' && order.dispatch_status === 'waiting_driver' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div>
+                <p className="font-bold">Belum Ada Driver Tersedia — Pesanan Masuk Antrean</p>
+                <p className="mt-0.5 text-[11px] text-amber-900">
+                  Sistem telah mencoba mencari driver otomatis
+                  {(order.dispatch_attempt_count ?? 0) > 0
+                    ? ` (${order.dispatch_attempt_count} percobaan)`
+                    : ''}{' '}
+                  namun belum ada yang online &amp; tersedia.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={redispatching}
+                onClick={() => void handleAutoRedispatch()}
+                className="border-amber-400 bg-white text-amber-950 hover:bg-amber-100"
+              >
+                {redispatching ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>Cari Driver Otomatis</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => openSpecificSection('admin_actions')}
+                className="border-amber-300 bg-white text-[#26352C] hover:bg-amber-100"
+              >
+                Tugaskan Manual
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {isJastip && order.status === 'awaiting_area_approval' && (
+          <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-3.5 text-xs space-y-2.5">
+            <div className="flex items-start gap-2 text-amber-950">
+              <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div>
+                <p className="font-bold">
+                  Tinjau Area Layanan — Lokasi Belanja di Luar Wilayah Aktif
+                </p>
+                <p className="mt-0.5 text-amber-900">
+                  {order.pickup_place_name || 'Lokasi Pilihan Peta'} — {order.pickup_address || 'Alamat belum tercatat'}
+                </p>
+              </div>
             </div>
 
+            <Input
+              value={areaReviewNote}
+              onChange={(e) => setAreaReviewNote(e.target.value)}
+              placeholder="Catatan tinjauan Admin (wajib jika menolak)..."
+              className="h-9 bg-white text-xs"
+            />
+
+            {showAreaRejectForm ? (
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={reviewingArea || !areaReviewNote.trim()}
+                  onClick={() => void handleReviewServiceArea('reject')}
+                  className="border-red-300 bg-red-600 text-white hover:bg-red-700 hover:text-white"
+                >
+                  {reviewingArea ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>Konfirmasi Tolak Permintaan</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setShowAreaRejectForm(false)}
+                >
+                  Batal
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={reviewingArea}
+                  onClick={() => void handleReviewServiceArea('approve')}
+                >
+                  {reviewingArea ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>Setujui &amp; Cari Driver</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={reviewingArea}
+                  onClick={() => setShowAreaRejectForm(true)}
+                  className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800"
+                >
+                  Tolak Area
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Migration 014: Regular-Order Exception Review Banner (Exceptions Only) */}
+        {isM14Regular &&
+          !isOrderFinished &&
+          order.address_verification_status !== 'admin_rejected' &&
+          (order.status === 'awaiting_area_approval' ||
+            order.service_area_review_status === 'pending' ||
+            order.address_verification_status === 'needs_confirmation' ||
+            (order.address_verification_status === 'verified_in_area' &&
+              order.routing_status === 'failed')) && (
+            <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-3.5 text-xs space-y-3">
+              <div className="flex items-start gap-2 text-amber-950">
+                <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                <div className="space-y-0.5">
+                  <p className="font-bold">
+                    {order.address_verification_status === 'needs_confirmation'
+                      ? 'Pengecualian Reguler — Lokasi Perlu Konfirmasi Pembeli / Admin'
+                      : order.address_verification_status === 'address_not_found'
+                        ? 'Pengecualian Reguler — Alamat Tidak Ditemukan'
+                        : order.address_verification_status === 'verified_in_area' &&
+                            order.routing_status === 'failed'
+                          ? 'Pengecualian Reguler — Routing OSRM Backend Gagal / Perlu Jarak Terverifikasi'
+                          : 'Pengecualian Reguler — Alamat / Titik Jemput Di Luar Area Layanan'}
+                  </p>
+                  <p className="text-amber-900">{order.delivery_address}</p>
+                  {order.address_verification_note && (
+                    <p className="text-[11px] text-amber-900">
+                      <strong>Catatan Backend/Driver:</strong> {order.address_verification_note}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-amber-800 tabular-nums">
+                    Koordinat target:{' '}
+                    {(order.address_verified_latitude ?? order.delivery_latitude) !== null &&
+                    (order.address_verified_longitude ?? order.delivery_longitude) !== null
+                      ? `${Number(order.address_verified_latitude ?? order.delivery_latitude).toFixed(5)}, ${Number(order.address_verified_longitude ?? order.delivery_longitude).toFixed(5)}`
+                      : 'Tidak tersedia'}
+                    {order.address_coord_mismatch_m !== null &&
+                    order.address_coord_mismatch_m !== undefined
+                      ? ` · Selisih pin pembeli: ${Math.round(Number(order.address_coord_mismatch_m))} m`
+                      : ''}
+                  </p>
+                  {order.driver_check_latitude !== null &&
+                    order.driver_check_latitude !== undefined &&
+                    order.driver_check_longitude !== null &&
+                    order.driver_check_longitude !== undefined && (
+                      <p className="text-[11px] text-amber-800 tabular-nums">
+                        GPS perangkat driver: {Number(order.driver_check_latitude).toFixed(5)},{' '}
+                        {Number(order.driver_check_longitude).toFixed(5)}
+                        {order.driver_check_accuracy_m !== null &&
+                        order.driver_check_accuracy_m !== undefined
+                          ? ` (akurasi ±${Math.round(Number(order.driver_check_accuracy_m))} m)`
+                          : ''}
+                        {order.driver_check_captured_at
+                          ? ` · ${new Date(order.driver_check_captured_at).toLocaleString('id-ID')}`
+                          : ''}
+                      </p>
+                    )}
+                </div>
+              </div>
+
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-amber-950">
+                    Area Layanan Aktif (jika memilih Ubah Area)
+                  </label>
+                  <select
+                    value={regSelectedAreaId}
+                    onChange={(e) => setRegSelectedAreaId(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-amber-300 bg-white px-2.5 text-xs text-[#26352C]"
+                  >
+                    <option value="">Pilih area layanan...</option>
+                    {serviceAreas
+                      .filter((a) => a.is_active)
+                      .map((area) => (
+                        <option key={area.id} value={area.id}>
+                          {area.name} (radius {area.radius_km} km)
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-amber-950">
+                    Jarak Terverifikasi Admin (km, opsional)
+                  </label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="500"
+                    value={regVerifiedDistanceInput}
+                    onChange={(e) => setRegVerifiedDistanceInput(e.target.value)}
+                    placeholder="Kosongkan jika sudah ada rute OSRM"
+                    className="h-9 bg-white text-xs"
+                  />
+                </div>
+              </div>
+
+              <Input
+                value={regReviewNote}
+                onChange={(e) => setRegReviewNote(e.target.value)}
+                placeholder="Catatan keputusan Admin (wajib untuk semua tindakan)..."
+                className="h-9 bg-white text-xs"
+              />
+
+              {showRegRejectForm ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={reviewingRegArea || !regReviewNote.trim()}
+                    onClick={() => void handleReviewRegularArea('reject')}
+                    className="border-red-300 bg-red-600 text-white hover:bg-red-700 hover:text-white"
+                  >
+                    {reviewingRegArea ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>Konfirmasi Tolak &amp; Batalkan</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={reviewingRegArea}
+                    onClick={() => setShowRegRejectForm(false)}
+                  >
+                    Batal
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={reviewingRegArea || !regReviewNote.trim()}
+                    onClick={() => void handleReviewRegularArea('approve_exception')}
+                  >
+                    {reviewingRegArea ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>Setujui Pengecualian</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={
+                      reviewingRegArea || !regReviewNote.trim() || !regSelectedAreaId
+                    }
+                    onClick={() => void handleReviewRegularArea('update_service_area')}
+                    className="border-[#245C43]/40 bg-white text-[#245C43] hover:bg-[#E8F0E8]"
+                  >
+                    <span>Ubah Area Layanan &amp; Setujui</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={reviewingRegArea}
+                    onClick={() => setShowRegRejectForm(true)}
+                    className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800"
+                  >
+                    Tolak &amp; Batalkan
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+        {order.status === 'issue_reported' && (
+          <div className="rounded-xl border border-red-300 bg-red-50 p-3.5 text-xs space-y-2.5">
+            <div className="flex items-start gap-2 text-red-950">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
+              <div>
+                <p className="font-bold">
+                  Kendala Dilaporkan:{' '}
+                  {order.issue_category
+                    ? ISSUE_CATEGORY_LABELS[order.issue_category]
+                    : 'Kendala operasional'}
+                </p>
+                {order.issue_description && (
+                  <p className="mt-0.5 text-red-900">{order.issue_description}</p>
+                )}
+              </div>
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-3">
+              <select
+                value={resolveTargetStatus}
+                onChange={(e) =>
+                  setResolveTargetStatus(
+                    e.target.value as
+                      | 'waiting_driver'
+                      | 'awaiting_area_approval'
+                      | 'driver_assigned'
+                      | 'checking_availability'
+                      | 'awaiting_price_confirmation'
+                      | 'awaiting_dp_payment'
+                      | 'cancelled'
+                  )
+                }
+                className="h-9 rounded-lg border border-red-200 bg-white px-2.5 text-xs text-[#26352C]"
+              >
+                <option value="waiting_driver">Cari Driver Ulang</option>
+                <option value="awaiting_area_approval">Tinjau Ulang Area Layanan</option>
+                <option value="driver_assigned">Lanjutkan dengan Driver</option>
+                <option value="checking_availability">Cek Ulang Ketersediaan</option>
+                <option value="awaiting_price_confirmation">Minta Ulang Persetujuan Harga</option>
+                <option value="awaiting_dp_payment">Minta Ulang Pembayaran DP</option>
+                <option value="cancelled">Batalkan Pesanan</option>
+              </select>
+              <Input
+                value={resolveNote}
+                onChange={(e) => setResolveNote(e.target.value)}
+                placeholder="Catatan solusi / tindak lanjut Admin (wajib)..."
+                className="h-9 bg-white text-xs sm:col-span-2"
+              />
+            </div>
+
+            <Button
+              type="button"
+              size="sm"
+              disabled={resolvingIssue || !resolveNote.trim()}
+              onClick={() => void handleResolveIssue()}
+            >
+              {resolvingIssue ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>Selesaikan Kendala</span>
+            </Button>
+          </div>
+        )}
+
+        {dpStatus === 'pending_verification' && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+            <span className="inline-flex items-center gap-1.5 font-bold">
+              <CreditCard className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              Bukti DP 70% ({formatRupiah(dpAmount)}) menunggu verifikasi Admin
+            </span>
             <div className="flex flex-wrap gap-2">
               {order.dp_proof_storage_path && (
                 <Button
@@ -1392,185 +1874,114 @@ function OrderEditorCard({
                   size="sm"
                   variant="outline"
                   onClick={() => onOpenDpPreview(order)}
+                  className="bg-white"
                 >
                   <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Lihat Bukti DP</span>
+                  <span>Lihat Bukti</span>
                 </Button>
               )}
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => openSpecificSection('shipping')}
+              >
+                Verifikasi DP
+              </Button>
+            </div>
+          </div>
+        )}
 
-              {dpStatus === 'pending_verification' && (
-                <>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={verifyingDp}
-                    onClick={() => void handleVerifyDp('verify')}
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Setujui DP (Terverifikasi)</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={verifyingDp}
-                    onClick={() => setShowDpRejectForm((prev) => !prev)}
-                    className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800"
-                  >
-                    Tolak DP
-                  </Button>
-                </>
+        {/* Row 4: Separate WA Communication Status + Main Expand/Collapse Detail Control */}
+        <div className="flex flex-col gap-2.5 border-t border-[#DCE5DC] pt-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-semibold text-[#4A5A50]">Komunikasi WA:</span>
+            <span
+              className={cn(
+                'rounded-md px-2 py-0.5 text-[11px] font-bold',
+                getWhatsAppBadgeClass(effectiveWaStatus)
               )}
-            </div>
+            >
+              {shortWaLabel}
+            </span>
+            <span className="font-medium text-[#4A5A50] tabular-nums">
+              ({order.whatsapp_send_count ?? 0}× konfirmasi/buka)
+            </span>
           </div>
-        )}
 
-        {showDpRejectForm && dpStatus === 'pending_verification' && (
-          <div className="rounded-lg border border-red-200 bg-red-50/70 p-3 space-y-2">
-            <Input
-              value={dpRejectReason}
-              onChange={(e) => setDpRejectReason(e.target.value)}
-              placeholder="Alasan penolakan DP (wajib, misal: nominal kurang / foto buram)..."
-              className="h-9 bg-white text-xs"
+          <button
+            type="button"
+            onClick={() => setDetailExpanded((prev) => !prev)}
+            aria-expanded={detailExpanded}
+            className={cn(
+              'inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer sm:min-h-[36px]',
+              detailExpanded
+                ? 'border-[#245C43] bg-[#245C43] text-white hover:bg-[#1C4935]'
+                : 'border-[#5B8C68] bg-[#E8F0E8] text-[#1D4E37] hover:bg-[#D8E7DA]'
+            )}
+          >
+            <span>{detailExpanded ? 'Tutup Detail Pesanan' : 'Lihat Detail Pesanan (7 Bagian)'}</span>
+            <ChevronDown
+              className={cn(
+                'h-4 w-4 transition-transform duration-150',
+                detailExpanded && 'rotate-180'
+              )}
+              aria-hidden="true"
             />
-            <div className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={verifyingDp || !dpRejectReason.trim()}
-                onClick={() => void handleVerifyDp('reject')}
-                className="border-red-300 bg-red-600 text-white hover:bg-red-700 hover:text-white"
-              >
-                Konfirmasi Tolak DP
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setShowDpRejectForm(false);
-                  setDpRejectReason('');
-                }}
-              >
-                Batal
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {dpLogsTableAvailable && dpLogs.length > 0 && (
-          <div className="border-t border-[#DCE5DC] pt-2">
-            <p className="text-[11px] font-semibold text-[#26352C]">Riwayat Verifikasi DP</p>
-            <ul className="mt-1 max-h-32 space-y-1 overflow-y-auto pr-1 text-[11px] text-[#788278]">
-              {dpLogs.map((log) => (
-                <li key={log.id} className="flex flex-wrap justify-between gap-2">
-                  <span>
-                    <strong className="text-[#26352C]">
-                      {DP_EVENT_LABELS[log.event_type]}
-                    </strong>
-                    {log.notes ? ` — ${log.notes}` : ''}
-                  </span>
-                  <span className="text-[10px] tabular-nums">
-                    {new Date(log.created_at).toLocaleString('id-ID')}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+          </button>
+        </div>
       </div>
 
-      {/* Warning banner when phone invalid or migration 007 missing */}
-      {(localWaWarning || waColumnMissing) && (
-        <div
-          role="alert"
-          className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900"
-        >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <div className="space-y-1">
-            {localWaWarning && <p>{localWaWarning}</p>}
-            {waColumnMissing && (
-              <p>
-                Catatan database: jalankan migration{' '}
-                <code className="font-mono font-semibold">
-                  007_order_whatsapp_confirmation.sql
-                </code>{' '}
-                di Supabase SQL Editor agar status komunikasi WhatsApp tersimpan permanen.
-              </p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Pickup Stops, Items & Calculation Breakdown */}
-      <div className="mt-4 grid gap-5 lg:grid-cols-12">
-        <div className="space-y-3 lg:col-span-6">
-          {isJastip ? (
-            <>
-              <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/60 p-3 text-xs space-y-1.5">
-                <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
-                  <MapPin className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-                  <span>Titik Pembelian Jastip Custom</span>
-                </p>
-                <p className="font-bold text-[#26352C]">
-                  {order.pickup_place_name || 'Lokasi Pilihan di Peta'}
-                </p>
-                {order.pickup_address && (
-                  <p className="text-[#788278]">{order.pickup_address}</p>
-                )}
-                {order.pickup_location_notes && (
-                  <p className="text-[11px] text-[#5B8C68]">
-                    Patokan: {order.pickup_location_notes}
+      {/* Collapsible Accordion Detail Sections */}
+      {detailExpanded && (
+        <div className="space-y-2.5 border-t border-[#DCE5DC] bg-[#F8F5EC]/60 p-3.5 sm:p-5">
+          {(localWaWarning || waColumnMissing) && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div className="space-y-1">
+                {localWaWarning && <p>{localWaWarning}</p>}
+                {waColumnMissing && (
+                  <p>
+                    Catatan database: jalankan migration{' '}
+                    <code className="font-mono font-semibold">
+                      007_order_whatsapp_confirmation.sql
+                    </code>{' '}
+                    di Supabase SQL Editor agar status komunikasi WhatsApp tersimpan permanen.
                   </p>
                 )}
-                {order.pickup_latitude != null && order.pickup_longitude != null && (
-                  <p className="font-mono text-[10px] text-[#788278] tabular-nums">
-                    {Number(order.pickup_latitude).toFixed(6)},{' '}
-                    {Number(order.pickup_longitude).toFixed(6)}
-                  </p>
-                )}
-                <div className="flex flex-wrap gap-3 pt-0.5 text-[11px]">
-                  {pickupNavUrl && (
-                    <a
-                      href={pickupNavUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-semibold text-[#245C43] hover:underline"
-                    >
-                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                      <span>Google Maps</span>
-                    </a>
-                  )}
-                  {pickupOsmUrl && (
-                    <a
-                      href={pickupOsmUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-semibold text-[#5B8C68] hover:underline"
-                    >
-                      <MapPin className="h-3 w-3" aria-hidden="true" />
-                      <span>OpenStreetMap</span>
-                    </a>
-                  )}
-                </div>
               </div>
+            </div>
+          )}
 
-              <div className="rounded-xl border border-[#DCE5DC] bg-white p-3 text-xs space-y-2">
-                <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
-                  <Package className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-                  <span>Barang Titipan ({jastipItems.length} item)</span>
-                </p>
+          {/* 1. Detail Produk */}
+          <OrderAccordionSection
+            title="Detail Produk"
+            icon={<Package className="h-4 w-4" aria-hidden="true" />}
+            meta={
+              isJastip
+                ? `${jastipItems.length} item`
+                : hasItemSubtotalMismatch
+                  ? '0 item · Perlu Cek'
+                  : `${order.order_items.length} item`
+            }
+            metaTone={hasItemSubtotalMismatch ? 'warning' : 'neutral'}
+            open={openSections.products}
+            onToggle={() => toggleSection('products')}
+          >
+            {isJastip ? (
+              <div className="text-xs space-y-2">
                 {jastipItems.length === 0 ? (
-                  <p className="text-[#788278]">Tidak ada barang tercatat.</p>
+                  <p className="text-[#4A5A50]">Tidak ada barang titipan tercatat.</p>
                 ) : (
-                  <ul className="divide-y divide-[#DCE5DC]/70 tabular-nums">
+                  <ul className="divide-y divide-[#DCE5DC] tabular-nums">
                     {jastipItems.map((item) => (
-                      <li key={item.id} className="py-2 space-y-1">
+                      <li key={item.id} className="py-2.5 space-y-1">
                         <div className="flex items-start justify-between gap-2">
                           <span className="font-semibold text-[#26352C]">
                             {item.item_order}. {item.item_name}{' '}
-                            <span className="font-normal text-[#788278]">
+                            <span className="font-normal text-[#4A5A50]">
                               (minta ×{item.quantity})
                             </span>
                           </span>
@@ -1582,7 +1993,7 @@ function OrderEditorCard({
                                 : formatRupiah(item.actual_line_total)}
                           </span>
                         </div>
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#788278]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#4A5A50]">
                           <span>
                             {JASTIP_ITEM_AVAILABILITY_LABELS[item.availability_status]}
                             {item.availability_status !== 'pending' &&
@@ -1612,668 +2023,1057 @@ function OrderEditorCard({
                   </ul>
                 )}
               </div>
-            </>
-          ) : (
-            <>
-              <div>
-                <p className="flex items-center gap-1.5 text-xs font-semibold text-[#26352C]">
-                  <Store className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-                  <span>Urutan Penjemputan ({order.total_umkm} UMKM)</span>
-                </p>
-                <ol className="mt-2 space-y-2">
-                  {order.order_stops.map((stop) => (
-                    <li
-                      key={stop.id}
-                      className="flex items-start gap-2.5 rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/60 p-2.5 text-xs"
+            ) : (
+              <div className="text-xs space-y-3">
+                {order.order_items.length === 0 ? (
+                  hasItemSubtotalMismatch ? (
+                    <div
+                      role="note"
+                      className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-amber-950"
                     >
-                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#245C43] text-[11px] font-bold text-white tabular-nums">
-                        {stop.pickup_order}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="font-semibold text-[#26352C]">
-                          {stop.umkm_name_snapshot}
+                      <AlertTriangle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1">
+                        <p className="font-bold">
+                          Subtotal produk tercatat {formatRupiah(authoritativeSubtotal)}, namun rincian item tidak tersedia (0 item)
                         </p>
-                        <p className="text-[#788278]">{stop.location_address_snapshot}</p>
-                        <p className="mt-0.5 text-[11px] text-[#5B8C68]">
-                          {stop.picked_up ? 'Sudah dijemput driver' : 'Belum dijemput'}
+                        <p className="text-[11px] leading-relaxed text-amber-900">
+                          Data pesanan di tabel <code className="font-mono font-semibold">order_items</code> memang kosong. Hal ini terjadi jika pembeli mengisi nominal subtotal manual saat checkout tanpa memilih item menu, atau bila penyimpanan detail item sebelumnya gagal.
                         </p>
                       </div>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-
-              <div className="rounded-xl border border-[#DCE5DC] bg-white p-3 text-xs">
-                <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
-                  <Package className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-                  <span>Daftar Produk ({order.order_items.length} item)</span>
-                </p>
-                {order.order_items.length === 0 ? (
-                  <p className="mt-1.5 text-[#788278]">
-                    Tidak ada rincian item menu — total produk mengikuti nilai subtotal tersimpan.
-                  </p>
+                    </div>
+                  ) : (
+                    <p className="text-[#4A5A50]">
+                      Tidak ada rincian item menu tercatat untuk pesanan ini.
+                    </p>
+                  )
                 ) : (
-                  <ul className="mt-2 divide-y divide-[#DCE5DC]/70 tabular-nums">
+                  <ul className="divide-y divide-[#DCE5DC] tabular-nums">
                     {order.order_items.map((item) => (
-                      <li key={item.id} className="flex items-center justify-between gap-2 py-1.5">
-                        <span className="text-[#26352C]">
-                          {item.item_name_snapshot}{' '}
-                          <span className="text-[#788278]">×{item.quantity}</span>
-                        </span>
+                      <li key={item.id} className="flex items-center justify-between gap-2 py-2">
                         <span className="font-medium text-[#26352C]">
+                          {item.item_name_snapshot}{' '}
+                          <span className="text-[#4A5A50]">×{item.quantity}</span>
+                        </span>
+                        <span className="font-bold text-[#26352C]">
                           {formatRupiah(item.line_total)}
                         </span>
                       </li>
                     ))}
                   </ul>
                 )}
-              </div>
-            </>
-          )}
-
-          <div className="rounded-xl border border-[#DCE5DC] bg-white p-3 text-xs text-[#788278]">
-            <p className="font-semibold text-[#26352C]">Snapshot Tarif Saat Pesanan Dibuat</p>
-            <p className="mt-1 tabular-nums">
-              Dasar {formatRupiah(order.snapshot_base_fee)} ({formatDistanceKm(Number(order.snapshot_base_distance_km))}) · +{formatRupiah(order.snapshot_extra_fee_per_km)}/km · +{formatRupiah(order.snapshot_extra_umkm_fee)}/UMKM ekstra · Bagi hasil JEKIY {Number(order.snapshot_jekiy_share_percent)}% / Driver {Number(order.snapshot_driver_share_percent)}%
-            </p>
-          </div>
-        </div>
-
-        <div className="space-y-3 lg:col-span-6">
-          <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/60 p-4 text-xs">
-            <p className="font-semibold text-[#26352C]">Rincian Kalkulasi Ongkir</p>
-            <dl className="mt-2.5 space-y-1.5 tabular-nums">
-              <div className="flex justify-between gap-3">
-                <dt className="text-[#788278]">Jarak Rute Jalan</dt>
-                <dd className="font-semibold text-[#26352C]">
-                  {order.route_distance_km !== null
-                    ? formatDistanceKm(Number(order.route_distance_km))
-                    : 'Belum tersedia'}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt className="text-[#788278]">Ongkir Dasar</dt>
-                <dd>{formatRupiah(order.snapshot_base_fee)}</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt className="text-[#788278]">
-                  Tambahan Jarak ({order.additional_km_billed ?? '—'} km)
-                </dt>
-                <dd>{formatRupiah(extraDistanceFee)}</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt className="text-[#788278]">Tambahan Kunjungan UMKM</dt>
-                <dd>{formatRupiah(order.umkm_extra_fee)}</dd>
-              </div>
-              <div className="flex justify-between gap-3 border-t border-[#DCE5DC] pt-1.5 font-bold text-[#245C43]">
-                <dt>Total Ongkir</dt>
-                <dd>{formatRupiah(order.total_shipping_fee)}</dd>
-              </div>
-              <div className="flex justify-between gap-3 text-[#26352C]">
-                <dt>Bagian JEKIY ({Number(order.snapshot_jekiy_share_percent)}%)</dt>
-                <dd className="font-semibold">{formatRupiah(order.jekiy_share)}</dd>
-              </div>
-              <div className="flex justify-between gap-3 text-[#26352C]">
-                <dt>Bagian Driver ({Number(order.snapshot_driver_share_percent)}%)</dt>
-                <dd className="font-semibold">{formatRupiah(order.driver_share)}</dd>
-              </div>
-              <div className="flex justify-between gap-3 border-t border-[#DCE5DC] pt-1.5">
-                <dt className="text-[#788278]">
-                  {isJastip ? 'Harga Barang Aktual' : 'Total Produk'}
-                </dt>
-                <dd>
-                  {isJastip && !hasConfirmedActualPrice
-                    ? 'Menunggu cek driver'
-                    : formatRupiah(authoritativeSubtotal)}
-                </dd>
-              </div>
-              {isJastip && (
-                <div className="flex justify-between gap-3">
-                  <dt className="text-[#788278]">Biaya Layanan Jastip</dt>
-                  <dd>
-                    {jastipFeeValue !== null
-                      ? formatRupiah(jastipFeeValue)
-                      : 'Belum dikonfigurasi Admin'}
-                  </dd>
+                <div className="flex items-center justify-between rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/80 px-3 py-2 text-xs tabular-nums">
+                  <span className="font-semibold text-[#4A5A50]">Subtotal Produk Tersimpan</span>
+                  <span className="font-extrabold text-[#245C43]">
+                    {formatRupiah(authoritativeSubtotal)}
+                  </span>
                 </div>
-              )}
-              <div className="flex justify-between gap-3 font-bold text-[#26352C]">
-                <dt>Total Pembayaran</dt>
-                <dd>
-                  {isJastip && !hasConfirmedActualPrice
-                    ? `Ongkir ${formatRupiah(order.total_shipping_fee)}`
-                    : formatRupiah(order.total_estimated_payment)}
-                </dd>
               </div>
-            </dl>
-            {previewCalc.ok && (
-              <p className="mt-2.5 rounded-lg border border-[#DCE5DC] bg-white px-2.5 py-1.5 text-[11px] text-[#5B8C68] tabular-nums">
-                Pratinjau simpan: Ongkir {formatRupiah(previewCalc.breakdown.totalShippingFee)} · Total Bayar {formatRupiah(previewCalc.breakdown.totalEstimatedPayment)}
-              </p>
             )}
-          </div>
+          </OrderAccordionSection>
 
-          {/* Separate WhatsApp Communication Status Box */}
-          <div className="rounded-xl border border-[#DCE5DC] bg-white p-4 text-xs space-y-2.5">
-            <div className="flex items-start justify-between gap-2">
-              <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
-                <MessageCircle className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-                <span>Status Komunikasi WhatsApp</span>
-              </p>
-              <span
-                className={
-                  effectiveWaStatus === 'sent_confirmed'
-                    ? 'font-bold text-[#245C43]'
-                    : effectiveWaStatus === 'whatsapp_opened'
-                      ? 'font-bold text-[#8F5B00]'
-                      : 'font-semibold text-[#788278]'
-                }
-              >
-                {WHATSAPP_STATUS_LABELS[effectiveWaStatus]}
-              </span>
-            </div>
-
-            <div className="space-y-1 text-[11px] text-[#788278] tabular-nums">
-              <p>
-                Jumlah pembukaan WhatsApp: <strong className="text-[#26352C]">{order.whatsapp_send_count ?? 0}×</strong>
-              </p>
-              {order.whatsapp_opened_at && (
-                <p>Terakhir dibuka: {new Date(order.whatsapp_opened_at).toLocaleString('id-ID')}</p>
+          {/* 2. Urutan Penjemputan UMKM / Titik Pembelian Jastip */}
+          <OrderAccordionSection
+            title={isJastip ? 'Titik Pembelian Jastip Custom' : 'Urutan Penjemputan UMKM'}
+            icon={<Store className="h-4 w-4" aria-hidden="true" />}
+            meta={isJastip ? '1 lokasi' : `${order.total_umkm} UMKM`}
+            open={openSections.stops}
+            onToggle={() => toggleSection('stops')}
+          >
+            <div className="space-y-3 text-xs">
+              {isJastip ? (
+                <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/60 p-3 space-y-1.5">
+                  <p className="font-bold text-[#26352C]">
+                    {order.pickup_place_name || 'Lokasi Pilihan di Peta'}
+                  </p>
+                  {order.pickup_address && (
+                    <p className="text-[#4A5A50]">{order.pickup_address}</p>
+                  )}
+                  {order.pickup_location_notes && (
+                    <p className="text-[11px] font-medium text-[#245C43]">
+                      Patokan: {order.pickup_location_notes}
+                    </p>
+                  )}
+                  {order.pickup_latitude != null && order.pickup_longitude != null && (
+                    <p className="font-mono text-[11px] text-[#4A5A50] tabular-nums">
+                      {Number(order.pickup_latitude).toFixed(6)},{' '}
+                      {Number(order.pickup_longitude).toFixed(6)}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-3 pt-1 text-[11px]">
+                    {pickupNavUrl && (
+                      <a
+                        href={pickupNavUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-bold text-[#245C43] hover:underline"
+                      >
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        <span>Google Maps</span>
+                      </a>
+                    )}
+                    {pickupOsmUrl && (
+                      <a
+                        href={pickupOsmUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-bold text-[#245C43] hover:underline"
+                      >
+                        <MapPin className="h-3 w-3" aria-hidden="true" />
+                        <span>OpenStreetMap</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ) : order.order_stops.length === 0 ? (
+                <p className="text-[#4A5A50]">Tidak ada titik penjemputan tercatat.</p>
+              ) : (
+                <ol className="space-y-2">
+                  {order.order_stops.map((stop) => (
+                    <li
+                      key={stop.id}
+                      className="flex items-start gap-2.5 rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/60 p-2.5"
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#245C43] text-[11px] font-bold text-white tabular-nums">
+                        {stop.pickup_order}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#26352C]">{stop.umkm_name_snapshot}</p>
+                        <p className="text-[#4A5A50]">{stop.location_address_snapshot}</p>
+                        <p className="mt-0.5 text-[11px] font-semibold text-[#245C43]">
+                          {stop.picked_up ? 'Sudah dijemput driver' : 'Belum dijemput'}
+                        </p>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
               )}
-              {order.whatsapp_sent_confirmed_at && (
-                <p className="text-[#245C43]">
-                  Dikonfirmasi terkirim: {new Date(order.whatsapp_sent_confirmed_at).toLocaleString('id-ID')} oleh{' '}
-                  {resolveProfileLabel(order.whatsapp_sent_confirmed_by, profilesById)}
-                </p>
-              )}
+
+              <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+                <p className="text-[11px] font-bold text-[#26352C]">Alamat Pengantaran Lengkap</p>
+                <p className="mt-0.5 text-xs text-[#3E4F45]">{order.delivery_address}</p>
+              </div>
             </div>
+          </OrderAccordionSection>
 
-            <p className="rounded-lg bg-[#F8F5EC] px-2.5 py-2 text-[11px] leading-relaxed text-[#788278]">
-              Admin tetap harus menekan tombol <strong className="text-[#26352C]">Kirim</strong> secara manual di WhatsApp. Membuka tautan WhatsApp <strong className="text-[#26352C]">tidak dianggap terkirim</strong> sebelum dikonfirmasi Admin.
-            </p>
+          {/* 3. Snapshot Tarif, Rincian Ongkir & DP 70% */}
+          <OrderAccordionSection
+            title="Snapshot Tarif dan Rincian Ongkir"
+            icon={<CreditCard className="h-4 w-4" aria-hidden="true" />}
+            meta={
+              dpStatus === 'pending_verification'
+                ? 'Verifikasi DP'
+                : `Ongkir ${formatRupiah(order.total_shipping_fee)}`
+            }
+            metaTone={dpStatus === 'pending_verification' ? 'warning' : 'info'}
+            open={openSections.shipping}
+            onToggle={() => toggleSection('shipping')}
+          >
+            <div className="space-y-4 text-xs">
+              <div className="grid gap-4 lg:grid-cols-2">
+                <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/60 p-3.5">
+                  <p className="font-bold text-[#26352C]">Rincian Kalkulasi Ongkir</p>
+                  <dl className="mt-2.5 space-y-1.5 tabular-nums">
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[#4A5A50]">Jarak Rute Jalan</dt>
+                      <dd className="font-semibold text-[#26352C]">
+                        {order.route_distance_km !== null
+                          ? formatDistanceKm(Number(order.route_distance_km))
+                          : 'Belum tersedia'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[#4A5A50]">Ongkir Dasar</dt>
+                      <dd className="font-medium text-[#26352C]">
+                        {formatRupiah(order.snapshot_base_fee)}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[#4A5A50]">
+                        Tambahan Jarak ({order.additional_km_billed ?? '—'} km)
+                      </dt>
+                      <dd className="font-medium text-[#26352C]">
+                        {formatRupiah(extraDistanceFee)}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-[#4A5A50]">Tambahan Kunjungan UMKM</dt>
+                      <dd className="font-medium text-[#26352C]">
+                        {formatRupiah(order.umkm_extra_fee)}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-3 border-t border-[#DCE5DC] pt-1.5 font-bold text-[#245C43]">
+                      <dt>Total Ongkir</dt>
+                      <dd>{formatRupiah(order.total_shipping_fee)}</dd>
+                    </div>
+                    <div className="flex justify-between gap-3 text-[#26352C]">
+                      <dt>Bagian JEKIY ({Number(order.snapshot_jekiy_share_percent)}%)</dt>
+                      <dd className="font-semibold">{formatRupiah(order.jekiy_share)}</dd>
+                    </div>
+                    <div className="flex justify-between gap-3 text-[#26352C]">
+                      <dt>Bagian Driver ({Number(order.snapshot_driver_share_percent)}%)</dt>
+                      <dd className="font-semibold">{formatRupiah(order.driver_share)}</dd>
+                    </div>
+                    <div className="flex justify-between gap-3 border-t border-[#DCE5DC] pt-1.5">
+                      <dt className="text-[#4A5A50]">
+                        {isJastip ? 'Harga Barang Aktual' : 'Total Produk'}
+                      </dt>
+                      <dd className="font-semibold text-[#26352C]">
+                        {isJastip && !hasConfirmedActualPrice
+                          ? 'Menunggu cek driver'
+                          : formatRupiah(authoritativeSubtotal)}
+                      </dd>
+                    </div>
+                    {isJastip && (
+                      <div className="flex justify-between gap-3">
+                        <dt className="text-[#4A5A50]">Biaya Layanan Jastip</dt>
+                        <dd className="font-medium text-[#26352C]">
+                          {jastipFeeValue !== null
+                            ? formatRupiah(jastipFeeValue)
+                            : 'Belum dikonfigurasi Admin'}
+                        </dd>
+                      </div>
+                    )}
+                    <div className="flex justify-between gap-3 font-extrabold text-[#26352C]">
+                      <dt>Total Pembayaran</dt>
+                      <dd>
+                        {isJastip && !hasConfirmedActualPrice
+                          ? `Ongkir ${formatRupiah(order.total_shipping_fee)}`
+                          : formatRupiah(order.total_estimated_payment)}
+                      </dd>
+                    </div>
+                  </dl>
+                  {previewCalc.ok && (
+                    <p className="mt-2.5 rounded-lg border border-[#DCE5DC] bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#245C43] tabular-nums">
+                      Pratinjau simpan: Ongkir {formatRupiah(previewCalc.breakdown.totalShippingFee)} · Total Bayar {formatRupiah(previewCalc.breakdown.totalEstimatedPayment)}
+                    </p>
+                  )}
+                </div>
 
-            {isOrderConfirmed && (
-              <div className="flex flex-wrap gap-2 pt-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={waBusy || !phoneValidation.valid}
-                  onClick={() => void handleResendWhatsApp()}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Kirim Ulang Konfirmasi WhatsApp</span>
-                </Button>
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-[#DCE5DC] bg-white p-3.5 text-[#3E4F45]">
+                    <p className="font-bold text-[#26352C]">Snapshot Tarif Saat Pesanan Dibuat</p>
+                    <p className="mt-1 leading-relaxed tabular-nums">
+                      Dasar {formatRupiah(order.snapshot_base_fee)} ({formatDistanceKm(Number(order.snapshot_base_distance_km))}) · +{formatRupiah(order.snapshot_extra_fee_per_km)}/km · +{formatRupiah(order.snapshot_extra_umkm_fee)}/UMKM ekstra · Bagi hasil JEKIY {Number(order.snapshot_jekiy_share_percent)}% / Driver {Number(order.snapshot_driver_share_percent)}%
+                    </p>
+                    {order.shipping_confirmed_at && (
+                      <p className="mt-2 border-t border-[#DCE5DC] pt-2 text-[11px] font-medium text-[#245C43] tabular-nums">
+                        Dikonfirmasi: {new Date(order.shipping_confirmed_at).toLocaleString('id-ID')} oleh{' '}
+                        {resolveProfileLabel(order.shipping_confirmed_by, profilesById)}
+                      </p>
+                    )}
+                  </div>
 
-                {readyWaUrl && (
-                  <Button asChild type="button" size="sm" variant="secondary">
-                    <a href={readyWaUrl} target="_blank" rel="noopener noreferrer">
-                      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Buka WhatsApp</span>
-                    </a>
-                  </Button>
+                  {/* DP 70% Verification Box */}
+                  <div className="rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/75 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-bold text-[#26352C]">
+                        {dpRequired ? 'Verifikasi DP 70% (Barang/Produk Saja)' : 'Pembayaran Tanpa DP'}
+                      </p>
+                      <span className="text-[11px] font-semibold text-[#245C43]">
+                        Cek Produk: {PRODUCT_AVAILABILITY_LABELS[availabilityStatus]}
+                      </span>
+                    </div>
+
+                    <div
+                      className={cn(
+                        'grid gap-2 grid-cols-2 tabular-nums',
+                        isJastip ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                      )}
+                    >
+                      <div className="rounded-lg border border-[#DCE5DC] bg-white p-2">
+                        <p className="text-[10px] font-semibold text-[#4A5A50]">
+                          {isJastip ? 'Harga Barang' : 'Subtotal Produk'}
+                        </p>
+                        <p className="font-bold text-[#26352C]">
+                          {isJastip && !hasConfirmedActualPrice
+                            ? 'Menunggu cek'
+                            : formatRupiah(authoritativeSubtotal)}
+                        </p>
+                      </div>
+                      {isJastip && (
+                        <div className="rounded-lg border border-[#DCE5DC] bg-white p-2">
+                          <p className="text-[10px] font-semibold text-[#4A5A50]">Biaya Jastip</p>
+                          <p className="font-bold text-[#26352C]">
+                            {jastipFeeValue !== null ? formatRupiah(jastipFeeValue) : 'Belum diatur'}
+                          </p>
+                        </div>
+                      )}
+                      <div className="rounded-lg border border-[#DCE5DC] bg-white p-2">
+                        <p className="text-[10px] font-semibold text-[#4A5A50]">DP 70%</p>
+                        <p className="font-bold text-[#245C43]">
+                          {dpRequired ? formatRupiah(dpAmount) : 'Tidak wajib'}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-[#DCE5DC] bg-white p-2">
+                        <p className="text-[10px] font-semibold text-[#4A5A50]">Sisa Barang (30%)</p>
+                        <p className="font-bold text-[#26352C]">{formatRupiah(remainingProduct)}</p>
+                      </div>
+                      <div className="rounded-lg border border-[#5B8C68]/50 bg-[#E8F0E8] p-2">
+                        <p className="text-[10px] font-semibold text-[#1D4E37]">Pembayaran Akhir</p>
+                        <p className="font-extrabold text-[#1D4E37]">
+                          {isJastip && !hasConfirmedActualPrice
+                            ? 'Menunggu cek'
+                            : formatRupiah(finalPaymentDue)}
+                        </p>
+                      </div>
+                    </div>
+
+                    {order.purchase_receipt_storage_path && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          onOpenJastipPreview(
+                            order.purchase_receipt_storage_path!,
+                            `Bukti Belanja ${order.order_code}`,
+                            order.purchase_receipt_mime_type
+                          )
+                        }
+                      >
+                        <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Lihat Bukti Belanja</span>
+                      </Button>
+                    )}
+
+                    {dpRequired && (
+                      <div className="space-y-2 border-t border-[#DCE5DC] pt-2.5">
+                        <div className="text-[11px] text-[#3E4F45] space-y-0.5">
+                          <p>
+                            Status DP:{' '}
+                            <strong className="text-[#26352C]">{DP_STATUS_LABELS[dpStatus]}</strong>
+                            {order.dp_payment_method
+                              ? ` · ${DP_PAYMENT_METHOD_LABELS[order.dp_payment_method]}`
+                              : ''}
+                          </p>
+                          {order.dp_buyer_note && <p>Catatan pembeli: {order.dp_buyer_note}</p>}
+                          {order.dp_verified_at && (
+                            <p className="font-medium text-[#245C43]">
+                              Diverifikasi {new Date(order.dp_verified_at).toLocaleString('id-ID')} oleh{' '}
+                              {resolveProfileLabel(order.dp_verified_by, profilesById)}
+                            </p>
+                          )}
+                          {order.dp_rejection_reason && (
+                            <p className="font-medium text-red-700">
+                              Alasan tolak: {order.dp_rejection_reason}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          {order.dp_proof_storage_path && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => onOpenDpPreview(order)}
+                            >
+                              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Lihat Bukti DP</span>
+                            </Button>
+                          )}
+                          {dpStatus === 'pending_verification' && (
+                            <>
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={verifyingDp}
+                                onClick={() => void handleVerifyDp('verify')}
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Setujui DP (Terverifikasi)</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={verifyingDp}
+                                onClick={() => setShowDpRejectForm((prev) => !prev)}
+                                className="border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800"
+                              >
+                                Tolak DP
+                              </Button>
+                            </>
+                          )}
+                        </div>
+
+                        {showDpRejectForm && dpStatus === 'pending_verification' && (
+                          <div className="rounded-lg border border-red-200 bg-red-50 p-3 space-y-2">
+                            <Input
+                              value={dpRejectReason}
+                              onChange={(e) => setDpRejectReason(e.target.value)}
+                              placeholder="Alasan penolakan DP (wajib, misal: nominal kurang / foto buram)..."
+                              className="h-9 bg-white text-xs"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={verifyingDp || !dpRejectReason.trim()}
+                                onClick={() => void handleVerifyDp('reject')}
+                                className="border-red-300 bg-red-600 text-white hover:bg-red-700 hover:text-white"
+                              >
+                                Konfirmasi Tolak DP
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() => {
+                                  setShowDpRejectForm(false);
+                                  setDpRejectReason('');
+                                }}
+                              >
+                                Batal
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {dpLogsTableAvailable && dpLogs.length > 0 && (
+                      <div className="border-t border-[#DCE5DC] pt-2">
+                        <p className="text-[11px] font-bold text-[#26352C]">Riwayat Verifikasi DP</p>
+                        <ul className="mt-1 max-h-32 space-y-1 overflow-y-auto pr-1 text-[11px] text-[#3E4F45]">
+                          {dpLogs.map((log) => (
+                            <li key={log.id} className="flex flex-wrap justify-between gap-2">
+                              <span>
+                                <strong className="text-[#26352C]">
+                                  {DP_EVENT_LABELS[log.event_type]}
+                                </strong>
+                                {log.notes ? ` — ${log.notes}` : ''}
+                              </span>
+                              <span className="text-[10px] text-[#4A5A50] tabular-nums">
+                                {new Date(log.created_at).toLocaleString('id-ID')}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </OrderAccordionSection>
+
+          {/* 4. Komunikasi WhatsApp dan Riwayat Pengiriman (Ringkas) */}
+          <OrderAccordionSection
+            title="Komunikasi WhatsApp dan Riwayat Pengiriman"
+            icon={<MessageCircle className="h-4 w-4" aria-hidden="true" />}
+            meta={`${shortWaLabel} · ${order.whatsapp_send_count ?? 0}×`}
+            metaTone={waMetaTone}
+            open={openSections.whatsapp}
+            onToggle={() => toggleSection('whatsapp')}
+          >
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-col gap-3 rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/60 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold text-[#4A5A50]">
+                      Status Komunikasi:
+                    </span>
+                    <span
+                      className={cn(
+                        'rounded-md px-2 py-0.5 text-[11px] font-bold',
+                        getWhatsAppBadgeClass(effectiveWaStatus)
+                      )}
+                    >
+                      {WHATSAPP_STATUS_LABELS[effectiveWaStatus]}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#3E4F45] tabular-nums">
+                    Pengiriman/pembukaan dikonfirmasi:{' '}
+                    <strong className="text-[#26352C]">{order.whatsapp_send_count ?? 0}×</strong>
+                    {order.whatsapp_opened_at
+                      ? ` · Terakhir dibuka: ${new Date(order.whatsapp_opened_at).toLocaleString('id-ID')}`
+                      : ''}
+                  </p>
+                  {order.whatsapp_sent_confirmed_at && (
+                    <p className="text-[11px] font-medium text-[#245C43] tabular-nums">
+                      Dikonfirmasi terkirim: {new Date(order.whatsapp_sent_confirmed_at).toLocaleString('id-ID')} oleh{' '}
+                      {resolveProfileLabel(order.whatsapp_sent_confirmed_by, profilesById)}
+                    </p>
+                  )}
+                </div>
+
+                {isOrderConfirmed && (
+                  <div className="flex flex-wrap gap-2">
+                    {readyWaUrl && (
+                      <Button asChild type="button" size="sm" variant="secondary">
+                        <a href={readyWaUrl} target="_blank" rel="noopener noreferrer">
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Buka WhatsApp</span>
+                        </a>
+                      </Button>
+                    )}
+
+                    {effectiveWaStatus !== 'sent_confirmed' && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={waBusy}
+                        onClick={() => void handleMarkWhatsAppSent()}
+                      >
+                        <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Konfirmasi Pesan Terkirim</span>
+                      </Button>
+                    )}
+
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={waBusy || !phoneValidation.valid}
+                      onClick={() => void handleResendWhatsApp()}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Kirim Ulang</span>
+                    </Button>
+                  </div>
                 )}
+              </div>
 
-                {effectiveWaStatus !== 'sent_confirmed' && (
+              <p className="text-[11px] leading-relaxed text-[#4A5A50]">
+                {phoneValidation.valid
+                  ? `Nomor valid (+${phoneValidation.normalized}). `
+                  : `${phoneValidation.message} `}
+                Membuka tautan WhatsApp tidak otomatis dianggap terkirim sebelum Admin menekan <strong className="text-[#26352C]">Konfirmasi Pesan Terkirim</strong>.
+              </p>
+
+              {/* Collapsible Communication History */}
+              <details className="rounded-lg border border-[#DCE5DC] bg-white px-3 py-2">
+                <summary className="flex cursor-pointer items-center justify-between text-[11px] font-bold text-[#26352C]">
+                  <span>Riwayat Komunikasi ({commLogs.length})</span>
+                  <span className="text-[10px] font-semibold text-[#4A5A50]">Buka / Tutup</span>
+                </summary>
+                <div className="mt-2 border-t border-[#DCE5DC] pt-2">
+                  {!commLogTableAvailable || waColumnMissing ? (
+                    <p className="text-[11px] text-amber-900">
+                      Riwayat komunikasi belum tersimpan permanen. Jalankan migration{' '}
+                      <code className="font-mono font-semibold">
+                        007_order_whatsapp_confirmation.sql
+                      </code>{' '}
+                      di Supabase SQL Editor.
+                    </p>
+                  ) : commLogs.length === 0 ? (
+                    <p className="text-[11px] text-[#4A5A50]">
+                      Belum ada aktivitas komunikasi yang tercatat untuk pesanan ini.
+                    </p>
+                  ) : (
+                    <ul className="max-h-40 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
+                      {commLogs.map((log) => (
+                        <li
+                          key={log.id}
+                          className="rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/60 px-2.5 py-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="font-semibold text-[#26352C]">
+                              {COMM_EVENT_LABELS[log.event_type]}
+                            </span>
+                            <span className="text-[10px] text-[#4A5A50] tabular-nums">
+                              {new Date(log.created_at).toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[10px] text-[#4A5A50]">
+                            Oleh: {resolveProfileLabel(log.actor_id, profilesById)}
+                            {log.recipient_phone ? ` · Tujuan: ${log.recipient_phone}` : ''}
+                          </p>
+                          {log.notes && (
+                            <p className="mt-0.5 text-[10px] text-[#3E4F45]">{log.notes}</p>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </details>
+            </div>
+          </OrderAccordionSection>
+
+          {/* 5. Verifikasi Jarak dan Pembayaran */}
+          <OrderAccordionSection
+            title="Verifikasi Jarak dan Pembayaran"
+            icon={<ShieldCheck className="h-4 w-4" aria-hidden="true" />}
+            meta={ROUTING_STATUS_LABELS[order.routing_status]}
+            open={openSections.verification}
+            onToggle={() => toggleSection('verification')}
+          >
+            <div className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#26352C]">
+                    Verifikasi Jarak (km)
+                  </label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={distanceInput}
+                    onChange={(e) => setDistanceInput(e.target.value)}
+                    placeholder="Mis. 3.4"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#26352C]">
+                    Total Produk (Rp)
+                  </label>
+                  <Input
+                    type="number"
+                    step="500"
+                    min="0"
+                    value={subtotalInput}
+                    onChange={(e) => setSubtotalInput(e.target.value)}
+                    placeholder="0"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#26352C]">
+                    Status Pesanan
+                  </label>
+                  <select
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value as OrderLifecycleStatus)}
+                    className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C]"
+                  >
+                    {statusSelectOptions.map((key) => (
+                      <option key={key} value={key}>
+                        {ORDER_STATUS_LABELS[key]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#26352C]">
+                    Status Pembayaran
+                  </label>
+                  <select
+                    value={paymentStatus}
+                    onChange={(e) => setPaymentStatus(e.target.value as PaymentStatus)}
+                    className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C]"
+                  >
+                    {(Object.keys(PAYMENT_STATUS_LABELS) as PaymentStatus[]).map((key) => (
+                      <option key={key} value={key}>
+                        {PAYMENT_STATUS_LABELS[key]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#26352C]">
+                    Status Settlement Driver
+                  </label>
+                  <select
+                    value={settlementStatus}
+                    onChange={(e) => setSettlementStatus(e.target.value as SettlementStatus)}
+                    className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C]"
+                  >
+                    {(Object.keys(SETTLEMENT_STATUS_LABELS) as SettlementStatus[]).map((key) => (
+                      <option key={key} value={key}>
+                        {SETTLEMENT_STATUS_LABELS[key]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[#DCE5DC] pt-3">
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-[#4A5A50]">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#5B8C68]" aria-hidden="true" />
+                  {isLegacyAwaitingAdmin
+                    ? 'Pesanan legacy: konfirmasi ongkir hanya untuk data lama sebelum auto-dispatch aktif.'
+                    : 'Auto-dispatch berjalan otomatis tanpa perlu konfirmasi ongkir Admin. Tombol ini hanya untuk koreksi opsional.'}
+                </span>
+                <div className="flex flex-wrap gap-2.5">
                   <Button
                     type="button"
+                    variant="outline"
                     size="sm"
-                    disabled={waBusy}
-                    onClick={() => void handleMarkWhatsAppSent()}
+                    disabled={saving || assigningDriver || waBusy}
+                    onClick={() => void handleSaveGeneralChanges()}
                   >
-                    <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Konfirmasi Pesan Terkirim</span>
+                    Simpan Perubahan
                   </Button>
-                )}
+                  <Button
+                    type="button"
+                    variant={isLegacyAwaitingAdmin ? 'default' : 'outline'}
+                    size="sm"
+                    disabled={saving || assigningDriver || waBusy}
+                    onClick={() => void handleConfirmShipping()}
+                  >
+                    <Truck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {saving
+                        ? 'Menyimpan...'
+                        : isLegacyAwaitingAdmin
+                          ? 'Konfirmasi Ongkir Final (Legacy)'
+                          : 'Perbarui Jarak/Ongkir (Opsional)'}
+                    </span>
+                  </Button>
+                </div>
               </div>
-            )}
+            </div>
+          </OrderAccordionSection>
 
-            {/* Activity History Timeline */}
-            <div className="border-t border-[#DCE5DC] pt-2.5">
-              <p className="text-[11px] font-semibold text-[#26352C]">
-                Riwayat Aktivitas Komunikasi
-              </p>
-              {!commLogTableAvailable || waColumnMissing ? (
-                <p className="mt-1 text-[11px] text-[#8F5B00]">
-                  Riwayat komunikasi belum tersimpan permanen. Jalankan migration{' '}
-                  <code className="font-mono font-semibold">007_order_whatsapp_confirmation.sql</code>{' '}
+          {/* 6. Riwayat Aktivitas Pesanan (Timeline) */}
+          <OrderAccordionSection
+            title="Riwayat Aktivitas Pesanan (Timeline)"
+            icon={<History className="h-4 w-4" aria-hidden="true" />}
+            meta={`${activityLogs.length} aktivitas`}
+            open={openSections.timeline}
+            onToggle={() => toggleSection('timeline')}
+          >
+            <div className="text-xs">
+              {!activityLogsTableAvailable ? (
+                <p className="text-[11px] text-amber-900">
+                  Riwayat aktivitas terpadu belum tersedia. Jalankan migration{' '}
+                  <code className="font-mono font-semibold">
+                    008_driver_assignment_and_tracking.sql
+                  </code>{' '}
                   di Supabase SQL Editor.
                 </p>
-              ) : commLogs.length === 0 ? (
-                <p className="mt-1 text-[11px] text-[#788278]">
-                  Belum ada aktivitas komunikasi yang tercatat untuk pesanan ini.
+              ) : activityLogs.length === 0 ? (
+                <p className="text-[11px] text-[#4A5A50]">
+                  Belum ada aktivitas pesanan yang tercatat.
                 </p>
               ) : (
-                <ul className="mt-1.5 max-h-40 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
-                  {commLogs.map((log) => (
+                <ul className="max-h-56 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
+                  {activityLogs.map((log) => (
                     <li
                       key={log.id}
-                      className="rounded-lg border border-[#DCE5DC]/80 bg-[#F8F5EC]/60 px-2.5 py-1.5"
+                      className="rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/60 px-3 py-2"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="font-semibold text-[#26352C]">
-                          {COMM_EVENT_LABELS[log.event_type]}
+                        <span className="font-bold text-[#26352C]">
+                          {ORDER_ACTIVITY_LABELS[log.activity_type]}
                         </span>
-                        <span className="text-[10px] text-[#788278] tabular-nums">
+                        <span className="text-[10px] font-medium text-[#4A5A50] tabular-nums">
                           {new Date(log.created_at).toLocaleString('id-ID')}
                         </span>
                       </div>
-                      <p className="mt-0.5 text-[10px] text-[#788278]">
+                      <p className="mt-0.5 text-[11px] text-[#3E4F45]">
                         Oleh: {resolveProfileLabel(log.actor_id, profilesById)}
-                        {log.recipient_phone ? ` · Tujuan: ${log.recipient_phone}` : ''}
+                        {log.notes ? ` · ${log.notes}` : ''}
                       </p>
-                      {log.notes && (
-                        <p className="mt-0.5 text-[10px] text-[#788278]">{log.notes}</p>
-                      )}
                     </li>
                   ))}
                 </ul>
               )}
-            </div>
-          </div>
-        </div>
-      </div>
 
-      {/* Verification & Order Status Controls */}
-      <div className="mt-5 grid gap-3 border-t border-[#DCE5DC] pt-4 sm:grid-cols-2 lg:grid-cols-5">
-        <div>
-          <label className="mb-1 block text-[11px] font-semibold text-[#26352C]">
-            Verifikasi Jarak (km)
-          </label>
-          <Input
-            type="number"
-            step="0.01"
-            min="0"
-            value={distanceInput}
-            onChange={(e) => setDistanceInput(e.target.value)}
-            placeholder="Mis. 3.4"
-          />
-        </div>
-
-        <div>
-          <label className="mb-1 block text-[11px] font-semibold text-[#26352C]">
-            Total Produk (Rp)
-          </label>
-          <Input
-            type="number"
-            step="500"
-            min="0"
-            value={subtotalInput}
-            onChange={(e) => setSubtotalInput(e.target.value)}
-            placeholder="0"
-          />
-        </div>
-
-        <div>
-          <label className="mb-1 block text-[11px] font-semibold text-[#26352C]">
-            Status Pesanan
-          </label>
-          <select
-            value={status}
-            onChange={(e) => setStatus(e.target.value as OrderLifecycleStatus)}
-            className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C]"
-          >
-            {statusSelectOptions.map((key) => (
-              <option key={key} value={key}>
-                {ORDER_STATUS_LABELS[key]}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div>
-          <label className="mb-1 block text-[11px] font-semibold text-[#26352C]">
-            Status Pembayaran
-          </label>
-          <select
-            value={paymentStatus}
-            onChange={(e) => setPaymentStatus(e.target.value as PaymentStatus)}
-            className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C]"
-          >
-            {(Object.keys(PAYMENT_STATUS_LABELS) as PaymentStatus[]).map((key) => (
-              <option key={key} value={key}>
-                {PAYMENT_STATUS_LABELS[key]}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div>
-          <label className="mb-1 block text-[11px] font-semibold text-[#26352C]">
-            Status Settlement Driver
-          </label>
-          <select
-            value={settlementStatus}
-            onChange={(e) => setSettlementStatus(e.target.value as SettlementStatus)}
-            className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C]"
-          >
-            {(Object.keys(SETTLEMENT_STATUS_LABELS) as SettlementStatus[]).map((key) => (
-              <option key={key} value={key}>
-                {SETTLEMENT_STATUS_LABELS[key]}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* Verification & Optional Shipping Update Buttons */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
-        <span className="inline-flex items-center gap-1.5 text-[11px] text-[#788278]">
-          <ShieldCheck className="h-3.5 w-3.5 text-[#5B8C68]" aria-hidden="true" />
-          {isLegacyAwaitingAdmin
-            ? 'Pesanan legacy: konfirmasi ongkir hanya untuk data lama sebelum auto-dispatch aktif.'
-            : 'Auto-dispatch berjalan otomatis tanpa perlu konfirmasi ongkir Admin. Tombol ini hanya untuk koreksi opsional.'}
-        </span>
-        <div className="flex flex-wrap gap-2.5">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={saving || assigningDriver || waBusy}
-            onClick={() => void handleSaveGeneralChanges()}
-          >
-            Simpan Perubahan
-          </Button>
-          <Button
-            type="button"
-            variant={isLegacyAwaitingAdmin ? 'default' : 'outline'}
-            size="sm"
-            disabled={saving || assigningDriver || waBusy}
-            onClick={() => void handleConfirmShipping()}
-          >
-            <Truck className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>
-              {saving
-                ? 'Menyimpan...'
-                : isLegacyAwaitingAdmin
-                  ? 'Konfirmasi Ongkir Final (Legacy)'
-                  : 'Perbarui Jarak/Ongkir (Opsional)'}
-            </span>
-          </Button>
-        </div>
-      </div>
-
-      {/* Driver Assignment & Manual Override Section — Fallback ONLY for exception handling */}
-      <details
-        open={needsFallbackDispatch}
-        className={cn(
-          'mt-5 rounded-xl border p-4',
-          needsFallbackDispatch
-            ? 'border-amber-300 bg-amber-50/40'
-            : 'border-[#DCE5DC] bg-[#E8F0E8]/40'
-        )}
-      >
-        <summary className="cursor-pointer list-none flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#26352C]">
-          <span className="inline-flex items-center gap-1.5">
-            <UserCheck className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
-            <span>Cadangan Pengecualian: Cari Ulang / Tugaskan Driver Manual</span>
-          </span>
-          <span className="text-[11px] font-medium text-[#788278]">
-            {needsFallbackDispatch
-              ? 'Dibuka otomatis karena perlu penanganan'
-              : 'Opsional (tidak perlu untuk alur normal)'}
-          </span>
-        </summary>
-
-        <div className="mt-4 space-y-4">
-        <p className="text-[11px] leading-relaxed text-[#788278]">
-          Gunakan kontrol di bawah ini <strong className="text-[#26352C]">hanya untuk pengecualian</strong> (tidak ada driver tersedia, semua driver menolak, atau perlu penggantian darurat). Pesanan reguler normal sudah diproses otomatis oleh sistem.
-        </p>
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-          <div className="grid flex-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-[#26352C]">
-                <UserCheck className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
-                <span>Penugasan Driver (Override Manual)</span>
-              </label>
-              <select
-                value={driverId}
-                disabled={isOrderFinished}
-                onChange={(e) => setDriverId(e.target.value)}
-                className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C] disabled:opacity-60"
-              >
-                <option value="">Belum ditugaskan</option>
-                {drivers.map((d) => {
-                  const avail = getDriverAvailability(d.id);
-                  const isCurrent = d.id === order.driver_id;
-                  const disabledOption =
-                    availabilityTableAvailable && avail !== 'available' && !isCurrent;
-                  return (
-                    <option key={d.id} value={d.id} disabled={disabledOption}>
-                      {d.full_name} — {DRIVER_AVAILABILITY_LABELS[avail]}
-                      {isCurrent ? ' (Aktif di pesanan ini)' : ''}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-
-            <div>
-              <label className="mb-1.5 block text-xs font-semibold text-[#26352C]">
-                Alasan Penggantian (Opsional)
-              </label>
-              <Input
-                type="text"
-                value={assignReason}
-                disabled={isOrderFinished}
-                onChange={(e) => setAssignReason(e.target.value)}
-                placeholder="Mis. Driver sebelumnya kendala kendaraan"
-                className="h-10 bg-white text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2 shrink-0">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={redispatching || assigningDriver || saving || isOrderFinished}
-              onClick={() => void handleAutoRedispatch()}
-            >
-              <RefreshCw
-                className={cn('h-3.5 w-3.5', redispatching && 'animate-spin')}
-                aria-hidden="true"
-              />
-              <span>Cari Driver Otomatis</span>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={assigningDriver || saving || driverWaBusy || isOrderFinished}
-              onClick={() => void handleAssignDriver()}
-            >
-              <Truck className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>
-                {assigningDriver
-                  ? 'Menugaskan...'
-                  : order.driver_id
-                    ? 'Ganti Driver Manual'
-                    : 'Tugaskan Manual'}
-              </span>
-            </Button>
-          </div>
-        </div>
-
-          {!availabilityTableAvailable && (
-            <p className="text-[11px] text-[#8F5B00]">
-              Catatan: tabel ketersediaan driver belum aktif. Jalankan migration{' '}
-              <code className="font-mono font-semibold">
-                008_driver_assignment_and_tracking.sql
-              </code>{' '}
-              di Supabase SQL Editor untuk mengaktifkan filter ketersediaan otomatis, anti-duplikasi penugasan aktif, dan notifikasi in-app driver.
-            </p>
-          )}
-
-          {order.driver_id && (
-            <div className="space-y-3 rounded-xl border border-[#DCE5DC] bg-white p-3.5 text-xs">
-              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="space-y-0.5">
-                  <p className="text-[#245C43]">
-                    Driver aktif:{' '}
-                    <strong>{resolveProfileLabel(order.driver_id, profilesById)}</strong>
+              {/* Migration 014: Read-only Address Verification Audit Log */}
+              {isM14Regular && (
+                <div className="mt-4 border-t border-[#DCE5DC] pt-3 space-y-2">
+                  <p className="text-[11px] font-bold text-[#1D2C24]">
+                    Audit Verifikasi Alamat &amp; Area Layanan ({addrVerifLogs.length})
                   </p>
-                  <p className="text-[11px] text-[#788278] tabular-nums">
-                    {order.driver_assigned_at
-                      ? `Ditugaskan: ${new Date(order.driver_assigned_at).toLocaleString('id-ID')}`
-                      : 'Waktu penugasan menunggu migration 008.'}
-                    {order.driver_accepted_at
-                      ? ` · Diterima driver: ${new Date(order.driver_accepted_at).toLocaleString('id-ID')}`
-                      : ''}
-                  </p>
+                  {!addrVerifLogsTableAvailable ? (
+                    <p className="text-[11px] text-amber-900">
+                      Tabel audit verifikasi alamat belum tersedia. Jalankan migration{' '}
+                      <code className="font-mono font-semibold">
+                        014_atomic_regular_order_creation.sql
+                      </code>{' '}
+                      di Supabase SQL Editor.
+                    </p>
+                  ) : addrVerifLogs.length === 0 ? (
+                    <p className="text-[11px] text-[#4A5A50]">
+                      Belum ada catatan verifikasi alamat untuk pesanan ini.
+                    </p>
+                  ) : (
+                    <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
+                      {addrVerifLogs.map((log) => (
+                        <li
+                          key={log.id}
+                          className="rounded-lg border border-[#DCE5DC] bg-white px-3 py-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="font-bold text-[#1D2C24]">
+                              {ADDRESS_VERIFICATION_OUTCOME_LABELS[log.outcome]}
+                            </span>
+                            <span className="text-[10px] font-medium text-[#4A5A50] tabular-nums">
+                              {new Date(log.created_at).toLocaleString('id-ID')}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[10px] text-[#4A5A50]">
+                            Peran: <strong className="text-[#1D2C24] uppercase">{log.actor_role}</strong>
+                            {' · '}
+                            {resolveProfileLabel(log.actor_id, profilesById)}
+                            {log.verification_source
+                              ? ` · Sumber: ${log.verification_source}`
+                              : ''}
+                            {log.matched_service_area_name
+                              ? ` · Area: ${log.matched_service_area_name}`
+                              : ''}
+                            {log.route_distance_km !== null
+                              ? ` · Rute: ${formatDistanceKm(Number(log.route_distance_km))}`
+                              : ''}
+                            {log.pin_mismatch_meters !== null &&
+                            log.pin_mismatch_meters !== undefined
+                              ? ` · Selisih pin: ${Math.round(Number(log.pin_mismatch_meters))} m`
+                              : ''}
+                          </p>
+                          {log.driver_gps_latitude !== null &&
+                            log.driver_gps_latitude !== undefined &&
+                            log.driver_gps_longitude !== null &&
+                            log.driver_gps_longitude !== undefined && (
+                              <p className="mt-0.5 text-[10px] text-[#4A5A50] tabular-nums">
+                                GPS perangkat driver: {Number(log.driver_gps_latitude).toFixed(5)},{' '}
+                                {Number(log.driver_gps_longitude).toFixed(5)}
+                                {log.driver_gps_accuracy_m !== null &&
+                                log.driver_gps_accuracy_m !== undefined
+                                  ? ` (±${Math.round(Number(log.driver_gps_accuracy_m))} m)`
+                                  : ''}
+                              </p>
+                            )}
+                          {log.notes && (
+                            <p className="mt-0.5 text-[11px] text-[#26352C]">{log.notes}</p>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
-                <span
-                  className={
-                    effectiveDriverWaStatus === 'sent_confirmed'
-                      ? 'text-[11px] font-bold text-[#245C43]'
-                      : effectiveDriverWaStatus === 'whatsapp_opened'
-                        ? 'text-[11px] font-bold text-[#8F5B00]'
-                        : 'text-[11px] font-semibold text-[#788278]'
-                  }
-                >
-                  Info Driver WA: {WHATSAPP_STATUS_LABELS[effectiveDriverWaStatus]}
-                </span>
-              </div>
+              )}
+            </div>
+          </OrderAccordionSection>
 
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={effectiveDriverWaStatus === 'not_sent' ? 'default' : 'outline'}
-                  disabled={driverWaBusy || !phoneValidation.valid}
-                  onClick={() =>
-                    void handleOpenDriverInfoWhatsApp(effectiveDriverWaStatus !== 'not_sent')
-                  }
-                >
-                  <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>
-                    {effectiveDriverWaStatus === 'not_sent'
-                      ? 'Kirim Informasi Driver via WhatsApp'
-                      : 'Kirim Ulang Info Driver via WhatsApp'}
-                  </span>
-                </Button>
+          {/* 7. Pengaturan dan Tindakan Admin (Fallback Override & Info Driver WA) */}
+          <OrderAccordionSection
+            title="Pengaturan dan Tindakan Admin"
+            icon={<Settings2 className="h-4 w-4" aria-hidden="true" />}
+            meta={needsFallbackDispatch ? 'Perlu perhatian' : 'Cadangan opsional'}
+            metaTone={needsFallbackDispatch ? 'warning' : 'neutral'}
+            open={openSections.admin_actions}
+            onToggle={() => toggleSection('admin_actions')}
+          >
+            <div className="space-y-4">
+              <p className="text-[11px] leading-relaxed text-[#4A5A50]">
+                Gunakan kontrol di bawah ini <strong className="text-[#26352C]">hanya untuk pengecualian</strong> (tidak ada driver tersedia, semua driver menolak, atau perlu penggantian darurat). Pesanan reguler normal sudah diproses otomatis oleh sistem.
+              </p>
 
-                {readyDriverWaUrl && (
-                  <Button asChild type="button" size="sm" variant="secondary">
-                    <a href={readyDriverWaUrl} target="_blank" rel="noopener noreferrer">
-                      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Buka WhatsApp</span>
-                    </a>
-                  </Button>
-                )}
+              <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+                <div className="grid flex-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-[#26352C]">
+                      <UserCheck className="h-4 w-4 text-[#245C43]" aria-hidden="true" />
+                      <span>Penugasan Driver (Override Manual)</span>
+                    </label>
+                    <select
+                      value={driverId}
+                      disabled={isOrderFinished}
+                      onChange={(e) => setDriverId(e.target.value)}
+                      className="h-10 w-full rounded-lg border border-[#DCE5DC] bg-white px-2.5 text-xs text-[#26352C] disabled:opacity-60"
+                    >
+                      <option value="">Belum ditugaskan</option>
+                      {drivers.map((d) => {
+                        const avail = getDriverAvailability(d.id);
+                        const isCurrent = d.id === order.driver_id;
+                        const disabledOption =
+                          availabilityTableAvailable && avail !== 'available' && !isCurrent;
+                        return (
+                          <option key={d.id} value={d.id} disabled={disabledOption}>
+                            {d.full_name} — {DRIVER_AVAILABILITY_LABELS[avail]}
+                            {isCurrent ? ' (Aktif di pesanan ini)' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
 
-                {effectiveDriverWaStatus !== 'sent_confirmed' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-bold text-[#26352C]">
+                      Alasan Penggantian (Opsional)
+                    </label>
+                    <Input
+                      type="text"
+                      value={assignReason}
+                      disabled={isOrderFinished}
+                      onChange={(e) => setAssignReason(e.target.value)}
+                      placeholder="Mis. Driver sebelumnya kendala kendaraan"
+                      className="h-10 bg-white text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2 shrink-0">
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={driverWaBusy}
-                    onClick={() => void handleMarkDriverWaSent()}
+                    disabled={redispatching || assigningDriver || saving || isOrderFinished}
+                    onClick={() => void handleAutoRedispatch()}
                   >
-                    <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Konfirmasi Pesan Terkirim</span>
+                    <RefreshCw
+                      className={cn('h-3.5 w-3.5', redispatching && 'animate-spin')}
+                      aria-hidden="true"
+                    />
+                    <span>Cari Driver Otomatis</span>
                   </Button>
-                )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={assigningDriver || saving || driverWaBusy || isOrderFinished}
+                    onClick={() => void handleAssignDriver()}
+                  >
+                    <Truck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {assigningDriver
+                        ? 'Menugaskan...'
+                        : order.driver_id
+                          ? 'Ganti Driver Manual'
+                          : 'Tugaskan Manual'}
+                    </span>
+                  </Button>
+                </div>
               </div>
 
-              <p className="text-[11px] leading-relaxed text-[#788278]">
-                Membuka WhatsApp tidak otomatis menandai pesan terkirim — Admin tetap harus menekan <strong className="text-[#26352C]">Kirim</strong> secara manual di WhatsApp lalu menandai konfirmasi terkirim.
-                {(order.driver_wa_send_count ?? 0) > 0
-                  ? ` (Dibuka ${order.driver_wa_send_count}×${order.driver_wa_opened_at ? `, terakhir ${new Date(order.driver_wa_opened_at).toLocaleString('id-ID')}` : ''})`
-                  : ''}
-                {driverWaColumnMissing && ' — Jalankan migration 008 untuk penyimpanan permanen.'}
-              </p>
-            </div>
-          )}
-
-          {/* Assignment Change History */}
-          {assignmentsTableAvailable && (
-            <div className="rounded-xl border border-[#DCE5DC] bg-white p-3.5 text-xs">
-              <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
-                <Clock className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-                <span>Riwayat Penugasan Driver</span>
-              </p>
-              {assignments.length === 0 ? (
-                <p className="mt-1.5 text-[11px] text-[#788278]">
-                  Belum ada riwayat penugasan driver yang tercatat.
+              {!availabilityTableAvailable && (
+                <p className="text-[11px] text-amber-900">
+                  Catatan: tabel ketersediaan driver belum aktif. Jalankan migration{' '}
+                  <code className="font-mono font-semibold">
+                    008_driver_assignment_and_tracking.sql
+                  </code>{' '}
+                  di Supabase SQL Editor untuk mengaktifkan filter ketersediaan otomatis, anti-duplikasi penugasan aktif, dan notifikasi in-app driver.
                 </p>
-              ) : (
-                <ul className="mt-2 max-h-40 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
-                  {assignments.map((row) => (
-                    <li
-                      key={row.id}
-                      className="rounded-lg border border-[#DCE5DC]/80 bg-[#F8F5EC]/60 px-2.5 py-1.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="font-semibold text-[#26352C]">
-                          {resolveProfileLabel(row.driver_id, profilesById)}{' '}
-                          <span className={row.is_active ? 'text-[#245C43]' : 'text-[#788278]'}>
-                            ({row.is_active ? 'Aktif' : 'Diganti / Selesai'})
-                          </span>
-                        </span>
-                        <span className="text-[10px] text-[#788278] tabular-nums">
-                          {new Date(row.assigned_at).toLocaleString('id-ID')}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-[10px] text-[#788278]">
-                        Oleh: {resolveProfileLabel(row.assigned_by, profilesById)}
-                        {row.unassigned_at
-                          ? ` · Dilepas: ${new Date(row.unassigned_at).toLocaleString('id-ID')}`
-                          : ''}
-                        {row.change_reason ? ` · Alasan: ${row.change_reason}` : ''}
+              )}
+
+              {order.driver_id && (
+                <div className="space-y-3 rounded-xl border border-[#DCE5DC] bg-[#F8F5EC]/60 p-3.5 text-xs">
+                  <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="space-y-0.5">
+                      <p className="text-[#245C43]">
+                        Driver aktif:{' '}
+                        <strong>{resolveProfileLabel(order.driver_id, profilesById)}</strong>
                       </p>
-                    </li>
-                  ))}
-                </ul>
+                      <p className="text-[11px] text-[#4A5A50] tabular-nums">
+                        {order.driver_assigned_at
+                          ? `Ditugaskan: ${new Date(order.driver_assigned_at).toLocaleString('id-ID')}`
+                          : 'Waktu penugasan menunggu migration 008.'}
+                        {order.driver_accepted_at
+                          ? ` · Diterima driver: ${new Date(order.driver_accepted_at).toLocaleString('id-ID')}`
+                          : ''}
+                      </p>
+                    </div>
+                    <span
+                      className={cn(
+                        'inline-flex w-fit rounded-md px-2 py-0.5 text-[11px] font-bold',
+                        getWhatsAppBadgeClass(effectiveDriverWaStatus)
+                      )}
+                    >
+                      Info Driver WA: {WHATSAPP_STATUS_LABELS[effectiveDriverWaStatus]}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={effectiveDriverWaStatus === 'not_sent' ? 'default' : 'outline'}
+                      disabled={driverWaBusy || !phoneValidation.valid}
+                      onClick={() =>
+                        void handleOpenDriverInfoWhatsApp(effectiveDriverWaStatus !== 'not_sent')
+                      }
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {effectiveDriverWaStatus === 'not_sent'
+                          ? 'Kirim Informasi Driver via WhatsApp'
+                          : 'Kirim Ulang Info Driver via WhatsApp'}
+                      </span>
+                    </Button>
+
+                    {readyDriverWaUrl && (
+                      <Button asChild type="button" size="sm" variant="secondary">
+                        <a href={readyDriverWaUrl} target="_blank" rel="noopener noreferrer">
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Buka WhatsApp</span>
+                        </a>
+                      </Button>
+                    )}
+
+                    {effectiveDriverWaStatus !== 'sent_confirmed' && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={driverWaBusy}
+                        onClick={() => void handleMarkDriverWaSent()}
+                      >
+                        <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Konfirmasi Pesan Terkirim</span>
+                      </Button>
+                    )}
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-[#4A5A50]">
+                    Membuka WhatsApp tidak otomatis menandai pesan terkirim — Admin tetap harus menekan <strong className="text-[#26352C]">Kirim</strong> secara manual di WhatsApp lalu menandai konfirmasi terkirim.
+                    {(order.driver_wa_send_count ?? 0) > 0
+                      ? ` (Dibuka ${order.driver_wa_send_count}×${order.driver_wa_opened_at ? `, terakhir ${new Date(order.driver_wa_opened_at).toLocaleString('id-ID')}` : ''})`
+                      : ''}
+                    {driverWaColumnMissing && ' — Jalankan migration 008 untuk penyimpanan permanen.'}
+                  </p>
+                </div>
+              )}
+
+              {assignmentsTableAvailable && (
+                <details className="rounded-lg border border-[#DCE5DC] bg-white px-3 py-2 text-xs">
+                  <summary className="flex cursor-pointer items-center justify-between text-[11px] font-bold text-[#26352C]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Clock className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
+                      Riwayat Penugasan Driver ({assignments.length})
+                    </span>
+                    <span className="text-[10px] font-semibold text-[#4A5A50]">Buka / Tutup</span>
+                  </summary>
+                  <div className="mt-2 border-t border-[#DCE5DC] pt-2">
+                    {assignments.length === 0 ? (
+                      <p className="text-[11px] text-[#4A5A50]">
+                        Belum ada riwayat penugasan driver yang tercatat.
+                      </p>
+                    ) : (
+                      <ul className="max-h-40 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
+                        {assignments.map((row) => (
+                          <li
+                            key={row.id}
+                            className="rounded-lg border border-[#DCE5DC] bg-[#F8F5EC]/60 px-2.5 py-1.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <span className="font-semibold text-[#26352C]">
+                                {resolveProfileLabel(row.driver_id, profilesById)}{' '}
+                                <span className={row.is_active ? 'text-[#245C43]' : 'text-[#4A5A50]'}>
+                                  ({row.is_active ? 'Aktif' : 'Diganti / Selesai'})
+                                </span>
+                              </span>
+                              <span className="text-[10px] text-[#4A5A50] tabular-nums">
+                                {new Date(row.assigned_at).toLocaleString('id-ID')}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-[10px] text-[#3E4F45]">
+                              Oleh: {resolveProfileLabel(row.assigned_by, profilesById)}
+                              {row.unassigned_at
+                                ? ` · Dilepas: ${new Date(row.unassigned_at).toLocaleString('id-ID')}`
+                                : ''}
+                              {row.change_reason ? ` · Alasan: ${row.change_reason}` : ''}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </details>
               )}
             </div>
-          )}
+          </OrderAccordionSection>
         </div>
-      </details>
-
-      {/* Unified Order Activity Timeline */}
-      <div className="mt-4 rounded-xl border border-[#DCE5DC] bg-white p-4 text-xs">
-        <p className="flex items-center gap-1.5 font-semibold text-[#26352C]">
-          <History className="h-3.5 w-3.5 text-[#245C43]" aria-hidden="true" />
-          <span>Riwayat Aktivitas Pesanan</span>
-        </p>
-        {!activityLogsTableAvailable ? (
-          <p className="mt-1.5 text-[11px] text-[#8F5B00]">
-            Riwayat aktivitas terpadu belum tersedia. Jalankan migration{' '}
-            <code className="font-mono font-semibold">
-              008_driver_assignment_and_tracking.sql
-            </code>{' '}
-            di Supabase SQL Editor.
-          </p>
-        ) : activityLogs.length === 0 ? (
-          <p className="mt-1.5 text-[11px] text-[#788278]">
-            Belum ada aktivitas pesanan yang tercatat.
-          </p>
-        ) : (
-          <ul className="mt-2 max-h-48 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
-            {activityLogs.map((log) => (
-              <li
-                key={log.id}
-                className="rounded-lg border border-[#DCE5DC]/80 bg-[#F8F5EC]/60 px-2.5 py-1.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-1">
-                  <span className="font-semibold text-[#26352C]">
-                    {ORDER_ACTIVITY_LABELS[log.activity_type]}
-                  </span>
-                  <span className="text-[10px] text-[#788278] tabular-nums">
-                    {new Date(log.created_at).toLocaleString('id-ID')}
-                  </span>
-                </div>
-                <p className="mt-0.5 text-[10px] text-[#788278]">
-                  Oleh: {resolveProfileLabel(log.actor_id, profilesById)}
-                  {log.notes ? ` · ${log.notes}` : ''}
-                </p>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+      )}
     </Card>
   );
 }
@@ -2309,9 +3109,12 @@ export function OrdersManagementPanel({
   const [filterTab, setFilterTab] = useState<OrderFilterTab>('all');
   const [serviceFilter, setServiceFilter] = useState<'all' | OrderType>('all');
 
-  // Migration 011: Admin exception notifications & DP verification logs
+  // Migration 011 & 014: Admin exception notifications, DP logs, address verification logs & service areas
   const [adminNotifs, setAdminNotifs] = useState<AdminNotificationsQueryResult | null>(null);
   const [dpLogsResult, setDpLogsResult] = useState<DpVerificationLogsQueryResult | null>(null);
+  const [addrLogsResult, setAddrLogsResult] =
+    useState<AddressVerificationLogsQueryResult | null>(null);
+  const [serviceAreas, setServiceAreas] = useState<ServiceAreaRow[]>([]);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewTitle, setPreviewTitle] = useState('');
   const [previewMime, setPreviewMime] = useState<string | null>(null);
@@ -2324,14 +3127,18 @@ export function OrdersManagementPanel({
   const loadExtraOpsData = useCallback(async () => {
     try {
       const orderIds = (ordersResult?.orders ?? []).map((o) => o.id);
-      const [notifRes, dpRes] = await Promise.all([
+      const [notifRes, dpRes, addrRes, areasRes] = await Promise.all([
         fetchAdminNotifications(),
         fetchOrderDpVerificationLogs(orderIds),
+        fetchOrderAddressVerificationLogs(orderIds),
+        fetchServiceAreas(),
       ]);
       setAdminNotifs(notifRes);
       setDpLogsResult(dpRes);
+      setAddrLogsResult(addrRes);
+      setServiceAreas(areasRes.areas);
     } catch {
-      // Optional when migration 011 has not yet been applied
+      // Optional when migration 011 / 014 has not yet been applied
     }
   }, [ordersResult?.orders]);
 
@@ -2353,6 +3160,13 @@ export function OrdersManagementPanel({
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'order_dp_verification_logs' },
+        () => {
+          void loadExtraOpsData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'order_address_verification_logs' },
         () => {
           void loadExtraOpsData();
         }
@@ -2520,7 +3334,7 @@ export function OrdersManagementPanel({
             <h2 className="font-display font-bold text-[#26352C]">
               Tabel Pesanan &amp; Ongkir Belum Tersedia
             </h2>
-            <p className="text-xs leading-relaxed text-[#788278]">
+            <p className="text-xs leading-relaxed text-[#3E4F45]">
               Jalankan migration{' '}
               <code className="font-mono text-[#26352C]">
                 005_fix_profiles_grants_and_rls.sql
@@ -2541,7 +3355,7 @@ export function OrdersManagementPanel({
     <div className="space-y-4">
       {/* Operational Exception Alerts Panel */}
       {adminNotifs && adminNotifs.tableAvailable && adminNotifs.notifications.length > 0 && (
-        <Card className="border-amber-200 bg-amber-50/40 p-4 sm:p-5 space-y-3">
+        <Card className="border-amber-300 bg-amber-50/45 p-4 sm:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Bell className="h-4 w-4 text-amber-800" aria-hidden="true" />
@@ -2573,14 +3387,14 @@ export function OrdersManagementPanel({
                 className={cn(
                   'flex flex-col gap-2 rounded-lg border px-3 py-2 sm:flex-row sm:items-center sm:justify-between',
                   n.is_read
-                    ? 'border-[#DCE5DC] bg-white/80 text-[#788278]'
+                    ? 'border-[#DCE5DC] bg-white/90 text-[#4A5A50]'
                     : 'border-amber-300 bg-white text-[#26352C]'
                 )}
               >
                 <div className="min-w-0">
                   <p className="font-bold">
                     {n.title}{' '}
-                    <span className="font-normal text-[10px] text-[#788278]">
+                    <span className="font-medium text-[10px] text-[#4A5A50]">
                       ({ADMIN_NOTIF_CATEGORY_LABELS[n.category] ?? n.category})
                     </span>
                   </p>
@@ -2694,11 +3508,11 @@ export function OrdersManagementPanel({
                 : 'border-[#DCE5DC] bg-white hover:bg-[#F8F5EC]'
             )}
           >
-            <p className="text-[11px] font-semibold text-[#788278]">{card.label}</p>
+            <p className="text-[11px] font-bold text-[#3E4F45]">{card.label}</p>
             <p className="mt-0.5 font-display text-2xl font-extrabold text-[#26352C] tabular-nums">
               {card.count}
             </p>
-            <p className="text-[10px] text-[#788278]">{card.hint}</p>
+            <p className="text-[10px] font-medium text-[#4A5A50]">{card.hint}</p>
           </button>
         ))}
       </div>
@@ -2797,7 +3611,7 @@ export function OrdersManagementPanel({
           <p className="text-sm font-semibold text-[#26352C]">
             Tidak ada pesanan pada filter ini
           </p>
-          <p className="mt-1 text-xs text-[#788278]">
+          <p className="mt-1 text-xs text-[#4A5A50]">
             Pesanan baru otomatis masuk ke pencarian driver tanpa perlu konfirmasi manual Admin. Halaman ini menampilkan pesanan yang perlu dipantau, verifikasi DP 70%, dan kendala operasional.
           </p>
         </Card>
@@ -2814,6 +3628,9 @@ export function OrdersManagementPanel({
             activityLogsTableAvailable={activityLogsTableAvailable}
             dpLogs={dpLogsResult?.logsByOrderId[order.id] ?? []}
             dpLogsTableAvailable={dpLogsResult?.tableAvailable ?? false}
+            addrVerifLogs={addrLogsResult?.logsByOrderId[order.id] ?? []}
+            addrVerifLogsTableAvailable={addrLogsResult?.tableAvailable ?? false}
+            serviceAreas={serviceAreas}
             availabilityByDriverId={availabilityByDriverId}
             availabilityTableAvailable={availabilityTableAvailable}
             drivers={drivers}
@@ -2859,7 +3676,7 @@ export function OrdersManagementPanel({
               <button
                 type="button"
                 onClick={() => setPreviewUrl(null)}
-                className="rounded-lg p-1 text-[#788278] hover:bg-[#F8F5EC] cursor-pointer"
+                className="rounded-lg p-1 text-[#4A5A50] hover:bg-[#F8F5EC] hover:text-[#26352C] cursor-pointer"
                 aria-label="Tutup pratinjau bukti DP"
               >
                 <X className="h-4 w-4" />
@@ -2867,7 +3684,7 @@ export function OrdersManagementPanel({
             </div>
             {previewMime === 'application/pdf' ? (
               <div className="space-y-3 text-center text-xs">
-                <p className="text-[#788278]">
+                <p className="text-[#4A5A50]">
                   Bukti DP berupa dokumen PDF (tautan berlaku 5 menit).
                 </p>
                 <Button asChild size="sm">

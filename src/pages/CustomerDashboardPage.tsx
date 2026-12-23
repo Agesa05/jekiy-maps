@@ -42,6 +42,11 @@ import {
   getStatusBadgeClass,
   getTrackingStepsForOrder,
 } from '@/src/lib/orderStatus';
+import {
+  ADDRESS_VERIFICATION_STATUS_LABELS,
+  isRegularAddressVerified,
+  isRegularOrderM14Managed,
+} from '@/src/lib/regularAddressVerification';
 import { buildExternalNavigationUrl, buildOsmViewUrl } from '@/src/lib/serviceArea';
 import { formatDistanceKm } from '@/src/lib/shipping';
 import { supabase } from '@/src/lib/supabase';
@@ -55,6 +60,7 @@ import {
   getJastipAssetSignedUrl,
 } from '@/src/services/jastipService';
 import {
+  buyerApproveRegularOrderPricing,
   expireStaleDriverOffer,
   fetchCustomerOrders,
   fetchOrderActivityLogs,
@@ -422,6 +428,33 @@ export function CustomerDashboardPage() {
     }
   };
 
+  const handleApproveRegularPricing = async (order: OrderWithDetails) => {
+    setApprovingPriceId(order.id);
+    setDpError(null);
+    setDpFeedback(null);
+    try {
+      await buyerApproveRegularOrderPricing(order.id);
+      const dpCheck = calculateDpBreakdown(
+        Number(order.product_subtotal ?? 0),
+        order.total_shipping_fee
+      );
+      setDpFeedback(
+        dpCheck.dpRequired
+          ? `Rincian harga & ongkir final ${order.order_code} disetujui! Silakan bayar DP 70% sebesar ${formatRupiah(dpCheck.dpAmount)} agar driver dapat mulai membeli produk.`
+          : `Rincian harga & ongkir final ${order.order_code} disetujui! Tanpa wajib DP, driver dapat langsung membeli produk Anda.`
+      );
+      await loadOrders();
+    } catch (err) {
+      setDpError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal menyetujui rincian harga dan ongkir final.'
+      );
+    } finally {
+      setApprovingPriceId(null);
+    }
+  };
+
   const orders = ordersResult?.orders ?? [];
   const hasBankConfig = Boolean(
     paymentSettings?.bank_name?.trim() && paymentSettings?.account_number?.trim()
@@ -618,7 +651,7 @@ export function CustomerDashboardPage() {
 
             const canPayDp =
               dpRequired &&
-              (isJastip
+              (isJastip || isRegularOrderM14Managed(order)
                 ? Boolean(order.buyer_price_approved_at)
                 : availabilityStatus === 'available') &&
               (dpStatus === 'awaiting_payment' || dpStatus === 'rejected');
@@ -689,6 +722,24 @@ export function CustomerDashboardPage() {
                               : 'Luar Area — Menunggu Persetujuan Admin'}
                         </span>
                       )}
+                      {!isJastip &&
+                        isRegularOrderM14Managed(order) &&
+                        order.address_verification_status && (
+                          <span
+                            className={cn(
+                              'rounded-md px-2 py-0.5 text-[11px] font-semibold',
+                              isRegularAddressVerified(order)
+                                ? 'bg-[#E8F0E8] text-[#245C43]'
+                                : order.address_verification_status === 'out_of_area' ||
+                                    order.address_verification_status === 'address_not_found' ||
+                                    order.address_verification_status === 'admin_rejected'
+                                  ? 'bg-red-50 text-red-700'
+                                  : 'bg-amber-50 text-amber-800'
+                            )}
+                          >
+                            {ADDRESS_VERIFICATION_STATUS_LABELS[order.address_verification_status]}
+                          </span>
+                        )}
                     </div>
 
                     {isJastip && (
@@ -954,6 +1005,85 @@ export function CustomerDashboardPage() {
                       </Button>
                       <span className="text-[11px] text-[#788278]">
                         DP 70% hanya dihitung dari harga barang aktual (tidak termasuk ongkir &amp; biaya layanan Jastip).
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Address Needs Confirmation Callout for Regular Orders (Migration 014) */}
+                {!isJastip &&
+                  isRegularOrderM14Managed(order) &&
+                  order.address_verification_status === 'needs_confirmation' && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-1">
+                      <p className="flex items-center gap-1.5 font-bold">
+                        <Clock className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                        <span>Alamat Tujuan Perlu Konfirmasi Pembeli / Admin</span>
+                      </p>
+                      <p className="text-amber-900">
+                        {order.address_verification_note ||
+                          'Tim backend belum dapat memverifikasi titik lokasi alamat Anda secara otomatis. Mohon tunggu pemeriksaan Admin atau hubungi admin bila perlu memperjelas patokan alamat.'}
+                      </p>
+                    </div>
+                  )}
+
+                {/* Buyer Price & Final Shipping Approval Callout for Regular Orders (Migration 014) */}
+                {!isJastip && order.status === 'awaiting_price_confirmation' && (
+                  <div className="rounded-xl border-2 border-[#245C43]/50 bg-[#E8F0E8]/70 p-4 text-xs space-y-3">
+                    <div className="space-y-1">
+                      <p className="font-display text-sm font-bold text-[#245C43]">
+                        Setujui Rincian Harga &amp; Ongkir Final
+                      </p>
+                      <p className="text-[#1D2C24]">
+                        Alamat tujuan dan stok produk telah diperiksa. Mohon periksa rincian total produk, jarak rute, dan ongkir final sebelum driver melakukan pembelian.
+                      </p>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 tabular-nums">
+                      <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+                        <p className="text-[10px] text-[#4A5A50]">Total Produk</p>
+                        <p className="font-bold text-[#1D2C24]">
+                          {formatRupiah(order.product_subtotal)}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+                        <p className="text-[10px] text-[#4A5A50]">
+                          Ongkir Final{' '}
+                          {order.route_distance_km !== null
+                            ? `(${formatDistanceKm(Number(order.route_distance_km))})`
+                            : ''}
+                        </p>
+                        <p className="font-bold text-[#1D2C24]">
+                          {formatRupiah(order.total_shipping_fee)}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+                        <p className="text-[10px] text-[#4A5A50]">Total Pembayaran</p>
+                        <p className="font-extrabold text-[#245C43]">
+                          {formatRupiah(order.total_estimated_payment)}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-[#DCE5DC] bg-white p-2.5">
+                        <p className="text-[10px] text-[#4A5A50]">DP 70% (Produk Saja)</p>
+                        <p className="font-bold text-[#245C43]">
+                          {dpCalc.dpRequired ? formatRupiah(dpCalc.dpAmount) : 'Tidak wajib DP'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={approvingPriceId === order.id}
+                        onClick={() => void handleApproveRegularPricing(order)}
+                      >
+                        {approvingPriceId === order.id ? (
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                        )}
+                        <span>Setujui Rincian Harga &amp; Ongkir Final</span>
+                      </Button>
+                      <span className="text-[11px] text-[#4A5A50]">
+                        DP 70% hanya berlaku jika subtotal produk di atas Rp30.000 (tidak termasuk ongkir).
                       </span>
                     </div>
                   </div>

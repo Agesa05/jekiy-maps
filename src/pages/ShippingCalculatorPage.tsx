@@ -78,9 +78,8 @@ export function ShippingCalculatorPage() {
   const [selectedUmkmIds, setSelectedUmkmIds] = useState<string[]>([]);
   const [pickToAddId, setPickToAddId] = useState('');
 
-  // Optional menu cart quantities + manual product subtotal fallback
+  // Required menu cart lines for regular orders (subtotal is strictly derived from items)
   const [cartLines, setCartLines] = useState<SelectedCartLine[]>([]);
-  const [manualSubtotal, setManualSubtotal] = useState('0');
 
   // Buyer delivery details
   const [customerName, setCustomerName] = useState('');
@@ -182,17 +181,17 @@ export function ShippingCalculatorPage() {
     [selectedStops]
   );
 
-  // Compute product subtotal from selected menus (or manual fallback if cart empty)
+  // Compute product subtotal strictly from selected catalog menu items
   const cartSubtotal = useMemo(
-    () => cartLines.reduce((sum, item) => sum + item.price * item.quantity, 0),
+    () =>
+      cartLines.reduce(
+        (sum, item) => sum + Math.round(item.price) * Math.floor(item.quantity),
+        0
+      ),
     [cartLines]
   );
 
-  const effectiveProductSubtotal = useMemo(() => {
-    if (cartLines.length > 0) return cartSubtotal;
-    const parsed = Number(manualSubtotal);
-    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : 0;
-  }, [cartLines.length, cartSubtotal, manualSubtotal]);
+  const effectiveProductSubtotal = cartSubtotal;
 
   const dpPreview = useMemo(
     () =>
@@ -551,8 +550,22 @@ export function ShippingCalculatorPage() {
       );
       return;
     }
+    if (cartLines.length === 0) {
+      setActionError(
+        'Pilih minimal satu produk dari menu UMKM sebelum melakukan checkout pesanan reguler. Untuk barang tanpa katalog, gunakan fitur Titip Beli / Jastip Custom.'
+      );
+      return;
+    }
+    if (
+      cartLines.some(
+        (line) => !Number.isFinite(line.price) || line.price < 0 || line.quantity < 1
+      )
+    ) {
+      setActionError('Terdapat item keranjang dengan harga atau jumlah tidak valid.');
+      return;
+    }
     if (effectiveProductSubtotal <= 0) {
-      setActionError('Pilih menu produk atau isi total harga produk lebih dari Rp0.');
+      setActionError('Total harga produk dari keranjang wajib lebih dari Rp0.');
       return;
     }
 
@@ -819,7 +832,7 @@ export function ShippingCalculatorPage() {
                       </div>
                     </div>
 
-                    {entry.business.menu.length > 0 && (
+                    {entry.business.menu.length > 0 ? (
                       <div className="border-t border-[#DCE5DC]/80 pt-2 space-y-1.5">
                         {entry.business.menu.map((menu) => {
                           const qty =
@@ -879,29 +892,36 @@ export function ShippingCalculatorPage() {
                           );
                         })}
                       </div>
+                    ) : (
+                      <p className="border-t border-[#DCE5DC]/80 pt-2 text-[11px] text-[#4A5A50]">
+                        UMKM ini belum memiliki daftar menu katalog. Untuk memesan barang di luar katalog, gunakan{' '}
+                        <Link to="/jastip" className="font-semibold text-[#245C43] underline underline-offset-2">
+                          Titip Beli / Jastip Custom
+                        </Link>
+                        .
+                      </p>
                     )}
                   </div>
                 ))}
               </div>
             )}
 
-            {cartLines.length === 0 && (
-              <div className="space-y-1 border-t border-[#DCE5DC] pt-3">
-                <label
-                  htmlFor="manual-subtotal"
-                  className="block text-[11px] font-semibold text-[#26352C]"
-                >
-                  Total Harga Produk (manual jika belum memilih menu di atas)
-                </label>
-                <Input
-                  id="manual-subtotal"
-                  type="number"
-                  min={0}
-                  step={500}
-                  value={manualSubtotal}
-                  onChange={(e) => setManualSubtotal(e.target.value)}
-                  className="h-10 tabular-nums"
-                />
+            {selectedStops.length > 0 && cartLines.length === 0 && (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                <div className="space-y-1">
+                  <p className="font-bold">Keranjang produk masih kosong</p>
+                  <p className="text-[11px] leading-relaxed text-amber-900">
+                    Pesanan reguler wajib memilih minimal satu produk dari menu UMKM di atas. Subtotal dihitung otomatis dari item dan kuantitas yang dipilih. Untuk belanja bebas di luar katalog, gunakan{' '}
+                    <Link to="/jastip" className="font-bold text-[#245C43] underline underline-offset-2">
+                      Titip Beli / Jastip Custom
+                    </Link>
+                    .
+                  </p>
+                </div>
               </div>
             )}
           </Card>
@@ -1209,7 +1229,13 @@ export function ShippingCalculatorPage() {
                     type="button"
                     size="lg"
                     onClick={() => void handleSaveOrderDraft()}
-                    disabled={savingOrder || selectedStops.length === 0 || Boolean(savedOrderCode)}
+                    disabled={
+                      savingOrder ||
+                      selectedStops.length === 0 ||
+                      cartLines.length === 0 ||
+                      effectiveProductSubtotal <= 0 ||
+                      Boolean(savedOrderCode)
+                    }
                     className="w-full"
                   >
                     {savingOrder ? (
@@ -1225,6 +1251,12 @@ export function ShippingCalculatorPage() {
                           : 'Pesan & Cari Driver Otomatis'}
                     </span>
                   </Button>
+
+                  {!savedOrderCode && selectedStops.length > 0 && cartLines.length === 0 && (
+                    <p className="text-[11px] font-medium text-amber-900">
+                      Tambahkan minimal 1 produk dari menu UMKM untuk mengaktifkan tombol pesan.
+                    </p>
+                  )}
 
                   {savedOrder && (
                     <div

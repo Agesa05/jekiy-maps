@@ -6,6 +6,7 @@ import {
 } from '@/src/lib/shipping';
 import { validateDpProofFile, isSafeDpProofPath } from '@/src/lib/dp';
 import { OFFER_TIMEOUT_SECONDS } from '@/src/lib/dispatch';
+import { safeTimestampToIso } from '@/src/lib/regularAddressVerification';
 import type {
   AdminNotificationRow,
   DpPaymentMethod,
@@ -15,6 +16,7 @@ import type {
   IssueCategory,
   OrderActivityLogRow,
   OrderActivityType,
+  OrderAddressVerificationLogRow,
   OrderAssignmentRow,
   OrderCommunicationEventType,
   OrderCommunicationLogRow,
@@ -317,9 +319,13 @@ function normalizeOrders(raw: unknown): OrderWithDetails[] {
 }
 
 /**
- * Inserts an order draft into Supabase.
- * Snapshot tariff, distance fee, extra UMKM fee, JEKIY share, and driver share
- * are strictly recomputed and enforced by PostgreSQL triggers (migration 006).
+ * Inserts a regular order into Supabase.
+ * Requires at least 1 valid product item; product_subtotal is derived strictly
+ * from the items so a regular order can never have subtotal > 0 with 0 items.
+ * Prefers the atomic RPC `create_regular_order_atomic` (migration 014) so that
+ * orders, order_stops, and order_items commit/rollback in a single transaction.
+ * Snapshot tariff, distance fee, extra UMKM fee, JEKIY share, driver share, and
+ * DP 70% remain strictly enforced by PostgreSQL triggers (migrations 006/011/012).
  */
 export async function createOrderDraftInSupabase(
   input: CreateOrderDraftInput
@@ -334,51 +340,59 @@ export async function createOrderDraftInSupabase(
     throw new Error('Nama penerima minimal 2 karakter.');
   }
 
-  const client = requireSupabaseClient();
-  const { data: createdOrder, error: orderError } = await client
-    .from('orders')
-    .insert({
-      customer_id: input.customerId,
-      customer_name: input.customerName.trim(),
-      customer_phone: input.customerPhone?.trim() || null,
-      delivery_address: input.deliveryAddress.trim(),
-      delivery_latitude: input.deliveryLatitude,
-      delivery_longitude: input.deliveryLongitude,
-      notes: input.notes?.trim() || null,
-      routing_status: input.routingStatus,
-      routing_provider: input.routingProvider ?? null,
-      route_distance_km: input.routeDistanceKm,
-      route_duration_minutes: input.routeDurationMinutes,
-      total_umkm: input.stops.length,
-      product_subtotal: Math.max(0, Math.round(input.productSubtotal)),
-      // Explicitly request auto-dispatch intake so even Admin test checkouts do not fall back
-      // to the legacy column DEFAULT 'awaiting_admin_confirmation' from migration 006.
-      status: 'waiting_driver',
-    })
-    .select('*')
-    .single();
-
-  if (orderError) {
-    if (isMissingTableError(orderError)) {
-      throw new Error(
-        'Tabel pesanan belum tersedia di Supabase. Jalankan migration 006_shipping_and_orders.sql terlebih dahulu.'
-      );
-    }
-    if (
-      orderError.code === '23514' &&
-      (orderError.message ?? '').toLowerCase().includes('status')
-    ) {
-      throw new Error(
-        'Skema status pesanan di database belum mendukung auto-dispatch (waiting_driver). Pastikan migration 011_auto_dispatch_and_dp.sql dan 012_jastip_custom_and_service_areas.sql sudah diterapkan.'
-      );
-    }
-    throw new Error(`Gagal menyimpan draf pesanan: ${orderError.message}`);
+  const rawItems = input.items ?? [];
+  if (rawItems.length === 0) {
+    throw new Error(
+      'Pilih minimal satu produk dari menu UMKM untuk membuat pesanan reguler.'
+    );
   }
 
-  const orderId = (createdOrder as { id: string }).id;
+  const stopUmkmIdSet = new Set(input.stops.map((stop) => stop.umkmId));
+  const validatedItems = rawItems.map((item) => {
+    const trimmedName = item.itemNameSnapshot.trim();
+    const unitPrice = Math.round(Number(item.unitPriceSnapshot));
+    const quantity = Math.floor(Number(item.quantity));
 
-  const stopRows = input.stops.map((stop, idx) => ({
-    order_id: orderId,
+    if (!item.umkmId || !stopUmkmIdSet.has(item.umkmId)) {
+      throw new Error(
+        `Item "${trimmedName || 'produk'}" tidak sesuai dengan daftar UMKM yang dipilih.`
+      );
+    }
+    if (!trimmedName) {
+      throw new Error('Nama item produk tidak valid.');
+    }
+    if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+      throw new Error(`Harga satuan item "${trimmedName}" tidak valid.`);
+    }
+    if (!Number.isFinite(quantity) || quantity < 1) {
+      throw new Error(`Kuantitas item "${trimmedName}" minimal 1.`);
+    }
+
+    return {
+      umkmId: item.umkmId,
+      menuId: item.menuId || null,
+      itemNameSnapshot: trimmedName,
+      unitPriceSnapshot: unitPrice,
+      quantity,
+    };
+  });
+
+  const computedSubtotal = validatedItems.reduce(
+    (sum, item) => sum + item.unitPriceSnapshot * item.quantity,
+    0
+  );
+  if (computedSubtotal <= 0) {
+    throw new Error(
+      'Total harga produk pesanan reguler harus lebih dari Rp0 berdasarkan item yang dipilih.'
+    );
+  }
+
+  const client = requireSupabaseClient();
+  let orderId: string | null = null;
+
+  // Prefer single-transaction atomic RPC (migration 014) so failure on stops/items
+  // rolls back the orders row automatically inside PostgreSQL.
+  const stopPayload = input.stops.map((stop, idx) => ({
     umkm_id: stop.umkmId,
     pickup_order: idx + 1,
     umkm_name_snapshot: stop.umkmNameSnapshot,
@@ -387,23 +401,113 @@ export async function createOrderDraftInSupabase(
     location_lng_snapshot: stop.locationLngSnapshot,
   }));
 
-  const { error: stopsError } = await client.from('order_stops').insert(stopRows);
-  if (stopsError) {
-    throw new Error(`Pesanan dibuat, namun gagal menyimpan urutan jemput UMKM: ${stopsError.message}`);
-  }
+  const itemPayload = validatedItems.map((item) => ({
+    umkm_id: item.umkmId,
+    menu_id: item.menuId,
+    item_name_snapshot: item.itemNameSnapshot,
+    unit_price_snapshot: item.unitPriceSnapshot,
+    quantity: item.quantity,
+  }));
 
-  if (input.items && input.items.length > 0) {
-    const itemRows = input.items.map((item) => ({
-      order_id: orderId,
-      umkm_id: item.umkmId,
-      menu_id: item.menuId,
-      item_name_snapshot: item.itemNameSnapshot,
-      unit_price_snapshot: Math.max(0, Math.round(item.unitPriceSnapshot)),
-      quantity: Math.max(1, Math.floor(item.quantity)),
+  const { data: atomicOrder, error: atomicError } = await client.rpc(
+    'create_regular_order_atomic',
+    {
+      p_customer_name: input.customerName.trim(),
+      p_customer_phone: input.customerPhone?.trim() || null,
+      p_delivery_address: input.deliveryAddress.trim(),
+      p_delivery_latitude: input.deliveryLatitude,
+      p_delivery_longitude: input.deliveryLongitude,
+      p_notes: input.notes?.trim() || null,
+      p_routing_status: input.routingStatus,
+      p_routing_provider: input.routingProvider ?? null,
+      p_route_distance_km: input.routeDistanceKm,
+      p_route_duration_minutes: input.routeDurationMinutes,
+      p_stops: stopPayload,
+      p_items: itemPayload,
+    }
+  );
+
+  if (!atomicError && atomicOrder) {
+    orderId = (atomicOrder as { id: string }).id;
+  } else if (atomicError && !isMissingFunctionError(atomicError)) {
+    throw new Error(`Gagal membuat pesanan reguler: ${atomicError.message}`);
+  } else {
+    // Fallback when migration 014 has not been applied yet:
+    // still enforce validated items & computedSubtotal, and never treat failure as success.
+    const { data: createdOrder, error: orderError } = await client
+      .from('orders')
+      .insert({
+        customer_id: input.customerId,
+        customer_name: input.customerName.trim(),
+        customer_phone: input.customerPhone?.trim() || null,
+        delivery_address: input.deliveryAddress.trim(),
+        delivery_latitude: input.deliveryLatitude,
+        delivery_longitude: input.deliveryLongitude,
+        notes: input.notes?.trim() || null,
+        routing_status: input.routingStatus,
+        routing_provider: input.routingProvider ?? null,
+        route_distance_km: input.routeDistanceKm,
+        route_duration_minutes: input.routeDurationMinutes,
+        total_umkm: input.stops.length,
+        product_subtotal: computedSubtotal,
+        // Explicitly request auto-dispatch intake so even Admin test checkouts do not fall back
+        // to the legacy column DEFAULT 'awaiting_admin_confirmation' from migration 006.
+        status: 'waiting_driver',
+      })
+      .select('*')
+      .single();
+
+    if (orderError) {
+      if (isMissingTableError(orderError)) {
+        throw new Error(
+          'Tabel pesanan belum tersedia di Supabase. Jalankan migration 006_shipping_and_orders.sql terlebih dahulu.'
+        );
+      }
+      if (
+        orderError.code === '23514' &&
+        (orderError.message ?? '').toLowerCase().includes('status')
+      ) {
+        throw new Error(
+          'Skema status pesanan di database belum mendukung auto-dispatch (waiting_driver). Pastikan migration 011_auto_dispatch_and_dp.sql dan 012_jastip_custom_and_service_areas.sql sudah diterapkan.'
+        );
+      }
+      throw new Error(`Gagal menyimpan draf pesanan: ${orderError.message}`);
+    }
+
+    orderId = (createdOrder as { id: string }).id;
+
+    const cleanupIncompleteOrder = async () => {
+      try {
+        await client.from('orders').delete().eq('id', orderId!);
+      } catch {
+        // RLS may disallow buyer DELETE; migration 014 RPC prevents orphans atomically in DB.
+      }
+    };
+
+    const stopRows = stopPayload.map((stop) => ({
+      order_id: orderId!,
+      ...stop,
     }));
+
+    const { error: stopsError } = await client.from('order_stops').insert(stopRows);
+    if (stopsError) {
+      await cleanupIncompleteOrder();
+      throw new Error(
+        `Pesanan dibatalkan karena gagal menyimpan urutan jemput UMKM: ${stopsError.message}`
+      );
+    }
+
+    const itemRows = itemPayload.map((item) => ({
+      order_id: orderId!,
+      ...item,
+    }));
+
     const { error: itemsError } = await client.from('order_items').insert(itemRows);
     if (itemsError) {
-      throw new Error(`Pesanan dibuat, namun gagal menyimpan item produk: ${itemsError.message}`);
+      await cleanupIncompleteOrder();
+      throw new Error(
+        `Pesanan dibatalkan karena gagal menyimpan rincian item produk: ${itemsError.message} (Terapkan migration 014_atomic_regular_order_creation.sql untuk rollback atomik penuh di database.)`
+      );
     }
   }
 
@@ -456,6 +560,11 @@ export async function createOrderDraftInSupabase(
   }
 
   const normalized = normalizeOrders([fullOrder])[0];
+  if (!normalized.order_items || normalized.order_items.length === 0) {
+    throw new Error(
+      'Pesanan reguler gagal diverifikasi karena tidak memiliki rincian item produk (order_items kosong).'
+    );
+  }
   let autoDispatchResult: AutoDispatchResult;
 
   if (dispatchErrorStatus) {
@@ -1771,6 +1880,244 @@ export async function markAllAdminNotificationsRead(): Promise<void> {
   if (error && !isMissingTableError(error)) {
     throw new Error(`Gagal menandai semua pemberitahuan dibaca: ${error.message}`);
   }
+}
+
+// ----------------------------------------------------------------------------
+// Migration 014: Combined Driver + Admin Service-Area & Address Verification
+// for Regular Orders (Jastip Custom flows remain completely untouched).
+// ----------------------------------------------------------------------------
+
+export type DriverAddressExceptionOutcome =
+  | 'out_of_area'
+  | 'address_not_found';
+
+export type AdminRegularAreaReviewDecision =
+  | 'approve_exception'
+  | 'update_service_area'
+  | 'reject';
+
+export interface DriverGpsEvidenceInput {
+  driverGpsLatitude?: number | null;
+  driverGpsLongitude?: number | null;
+  driverGpsAccuracyMeters?: number | null;
+  driverGpsTimestampMs?: number | null;
+}
+
+export interface BackendAddressVerificationResult {
+  order: OrderWithDetails;
+  verification: {
+    result: 'verified_in_area' | 'out_of_area' | 'needs_confirmation';
+    outcome: string;
+    routingOk?: boolean;
+    matchedServiceAreaName?: string;
+    routeDistanceKm?: number | null;
+    message?: string;
+  };
+}
+
+export async function verifyRegularOrderAddressViaBackend(
+  input: {
+    orderId: string;
+    note?: string;
+    reportedLatitude?: number | null;
+    reportedLongitude?: number | null;
+  } & DriverGpsEvidenceInput
+): Promise<BackendAddressVerificationResult> {
+  const client = requireSupabaseClient();
+  // Explicitly send ONLY coordinates, note, and driver device GPS evidence.
+  // Routing provider, distance, duration, role, and user ID are never sent or trusted from the browser.
+  const { data, error } = await client.functions.invoke(
+    'verify-regular-order-address',
+    {
+      body: {
+        orderId: input.orderId,
+        note: input.note?.trim() || undefined,
+        reportedLatitude: input.reportedLatitude ?? null,
+        reportedLongitude: input.reportedLongitude ?? null,
+        driverGpsLatitude: input.driverGpsLatitude ?? null,
+        driverGpsLongitude: input.driverGpsLongitude ?? null,
+        driverGpsAccuracyMeters: input.driverGpsAccuracyMeters ?? null,
+        driverGpsTimestampMs: input.driverGpsTimestampMs ?? null,
+      },
+    }
+  );
+
+  if (error) {
+    const rawMsg =
+      error instanceof Error ? error.message : 'Gagal menghubungi layanan verifikasi backend.';
+    throw new Error(
+      rawMsg.includes('Failed to send a request to the Edge Function') ||
+        rawMsg.includes('FunctionsFetchError')
+        ? 'Layanan backend verifikasi alamat (Edge Function verify-regular-order-address) belum aktif atau tidak dapat dijangkau.'
+        : rawMsg
+    );
+  }
+
+  const payload = data as {
+    error?: string;
+    verification?: BackendAddressVerificationResult['verification'];
+  } | null;
+
+  if (payload?.error) {
+    throw new Error(payload.error);
+  }
+
+  const reloaded = await reloadOrderWithDetails(input.orderId);
+  return {
+    order: reloaded,
+    verification: payload?.verification ?? {
+      result:
+        reloaded.address_verification_status === 'verified_in_area'
+          ? 'verified_in_area'
+          : reloaded.address_verification_status === 'out_of_area'
+            ? 'out_of_area'
+            : 'needs_confirmation',
+      outcome: reloaded.address_verification_status ?? 'needs_buyer_confirmation',
+      routingOk: reloaded.routing_status === 'calculated',
+      routeDistanceKm:
+        reloaded.route_distance_km !== null ? Number(reloaded.route_distance_km) : null,
+      message: reloaded.address_verification_note ?? undefined,
+    },
+  };
+}
+
+export async function driverReportRegularAddressException(
+  input: {
+    orderId: string;
+    outcome: DriverAddressExceptionOutcome;
+    note: string;
+    reportedLatitude?: number | null;
+    reportedLongitude?: number | null;
+  } & DriverGpsEvidenceInput
+): Promise<OrderWithDetails> {
+  if (!input.note.trim()) {
+    throw new Error(
+      'Catatan alasan wajib diisi saat melaporkan alamat di luar area atau tidak ditemukan.'
+    );
+  }
+  const client = requireSupabaseClient();
+  const capturedAtIso = safeTimestampToIso(input.driverGpsTimestampMs);
+
+  const { error } = await client.rpc('driver_verify_regular_address', {
+    p_order_id: input.orderId,
+    p_outcome: input.outcome,
+    p_note: input.note.trim(),
+    p_reported_latitude: input.reportedLatitude ?? null,
+    p_reported_longitude: input.reportedLongitude ?? null,
+    p_driver_gps_latitude: input.driverGpsLatitude ?? null,
+    p_driver_gps_longitude: input.driverGpsLongitude ?? null,
+    p_driver_gps_accuracy_m: input.driverGpsAccuracyMeters ?? null,
+    p_driver_gps_captured_at: capturedAtIso,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi laporan pengecualian alamat oleh driver belum aktif. Jalankan migration 014_atomic_regular_order_creation.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(error.message || 'Gagal menyimpan laporan pengecualian alamat.');
+  }
+
+  return reloadOrderWithDetails(input.orderId);
+}
+
+export async function buyerApproveRegularOrderPricing(
+  orderId: string
+): Promise<OrderWithDetails> {
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('buyer_approve_regular_order_pricing', {
+    p_order_id: orderId,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi persetujuan harga & ongkir reguler belum aktif. Jalankan migration 014_atomic_regular_order_creation.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(
+      error.message || 'Gagal menyetujui rincian harga dan ongkir final.'
+    );
+  }
+
+  return reloadOrderWithDetails(orderId);
+}
+
+export async function reviewRegularOrderAreaAsAdmin(input: {
+  orderId: string;
+  decision: AdminRegularAreaReviewDecision;
+  note: string;
+  verifiedDistanceKm?: number | null;
+  serviceAreaId?: string | null;
+}): Promise<OrderWithDetails> {
+  if (!input.note.trim()) {
+    throw new Error('Catatan keputusan Admin wajib diisi untuk jejak audit.');
+  }
+  if (input.decision === 'update_service_area' && !input.serviceAreaId) {
+    throw new Error('Pilih area layanan aktif terlebih dahulu.');
+  }
+  const client = requireSupabaseClient();
+  const { error } = await client.rpc('review_regular_order_area_as_admin', {
+    p_order_id: input.orderId,
+    p_decision: input.decision,
+    p_note: input.note.trim(),
+    p_verified_distance_km: input.verifiedDistanceKm ?? null,
+    p_service_area_id: input.serviceAreaId ?? null,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      throw new Error(
+        'Fungsi tinjauan area layanan pesanan reguler belum aktif. Jalankan migration 014_atomic_regular_order_creation.sql di Supabase SQL Editor.'
+      );
+    }
+    throw new Error(
+      error.message || 'Gagal memproses tinjauan area layanan pesanan reguler.'
+    );
+  }
+
+  return reloadOrderWithDetails(input.orderId);
+}
+
+export interface AddressVerificationLogsQueryResult {
+  logsByOrderId: Record<string, OrderAddressVerificationLogRow[]>;
+  tableAvailable: boolean;
+  errorMessage: string | null;
+}
+
+export async function fetchOrderAddressVerificationLogs(
+  orderIds: string[]
+): Promise<AddressVerificationLogsQueryResult> {
+  const client = requireSupabaseClient();
+  if (orderIds.length === 0) {
+    return { logsByOrderId: {}, tableAvailable: true, errorMessage: null };
+  }
+
+  const { data, error } = await client
+    .from('order_address_verification_logs')
+    .select('*')
+    .in('order_id', orderIds)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    if (isMissingTableError(error)) {
+      return { logsByOrderId: {}, tableAvailable: false, errorMessage: null };
+    }
+    return {
+      logsByOrderId: {},
+      tableAvailable: true,
+      errorMessage: `Gagal memuat riwayat verifikasi alamat: ${error.message}`,
+    };
+  }
+
+  const grouped: Record<string, OrderAddressVerificationLogRow[]> = {};
+  for (const row of (data ?? []) as OrderAddressVerificationLogRow[]) {
+    if (!grouped[row.order_id]) grouped[row.order_id] = [];
+    grouped[row.order_id].push(row);
+  }
+
+  return { logsByOrderId: grouped, tableAvailable: true, errorMessage: null };
 }
 
 

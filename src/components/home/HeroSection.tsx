@@ -69,72 +69,58 @@ export function HeroSection() {
             {/* Primary Service Navigation Cards */}
             <nav
               aria-label="Menu layanan utama JEKIY"
-              className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-3.5"
+              className="mt-5 grid grid-cols-2 gap-2.5 sm:gap-3.5"
             >
               <Link
                 to="/jelajah"
-                className="group relative flex h-full items-center gap-3.5 rounded-2xl border-2 border-[#245C43] bg-[#245C43] p-4 text-white shadow-[0_8px_22px_-10px_rgba(36,92,67,0.45)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#1D4B36] hover:border-[#1D4B36] hover:shadow-[0_12px_26px_-10px_rgba(36,92,67,0.52)] active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#245C43] focus-visible:ring-offset-2 focus-visible:ring-offset-[#F8F5EC] sm:flex-col sm:items-start sm:justify-between sm:p-5"
+                className="group relative flex h-full min-w-0 flex-col items-start justify-between rounded-2xl border-2 border-[#245C43] bg-[#245C43] p-3 text-white shadow-[0_8px_22px_-10px_rgba(36,92,67,0.45)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#1D4B36] hover:border-[#1D4B36] hover:shadow-[0_12px_26px_-10px_rgba(36,92,67,0.52)] active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#245C43] focus-visible:ring-offset-2 focus-visible:ring-offset-[#F8F5EC] sm:p-5"
               >
-                <div className="flex shrink-0 items-center justify-between sm:w-full">
-                  <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-white/15 text-white transition-transform duration-200 group-hover:scale-105">
-                    <MapPin className="h-6 w-6" aria-hidden="true" />
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white transition-transform duration-200 group-hover:scale-105 sm:h-12 sm:w-12">
+                    <MapPin className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />
                   </span>
                   <span
-                    className="hidden h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white transition-transform duration-200 group-hover:translate-x-0.5 sm:inline-flex"
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-transform duration-200 group-hover:translate-x-0.5 sm:h-8 sm:w-8"
                     aria-hidden="true"
                   >
-                    <ArrowRight className="h-4 w-4" />
+                    <ArrowRight className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   </span>
                 </div>
 
-                <div className="min-w-0 flex-1 sm:mt-4 sm:w-full">
-                  <p className="font-display text-[15px] font-bold leading-snug text-white sm:text-base">
-                    Buka Peta UMKM
+                <div className="mt-3 min-w-0 w-full sm:mt-4">
+                  <p className="font-display text-[13.5px] font-bold leading-snug text-white break-words sm:text-base">
+                    Jelajah UMKM
                   </p>
-                  <p className="mt-1 text-xs leading-relaxed text-white/85">
-                    Jelajahi UMKM lokal di peta
+                  <p className="mt-1 text-[11px] leading-snug text-white/85 break-words sm:text-xs sm:leading-relaxed">
+                    Temukan UMKM lokal
                   </p>
                 </div>
-
-                <span
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-transform duration-200 group-hover:translate-x-0.5 sm:hidden"
-                  aria-hidden="true"
-                >
-                  <ArrowRight className="h-4 w-4" />
-                </span>
               </Link>
 
               <Link
                 to="/jastip"
-                className="group relative flex h-full items-center gap-3.5 rounded-2xl border-2 border-[#245C43] bg-white p-4 text-[#245C43] shadow-[0_6px_18px_-10px_rgba(36,92,67,0.18)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#E8F0E8]/55 hover:shadow-[0_12px_24px_-10px_rgba(36,92,67,0.24)] active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#245C43] focus-visible:ring-offset-2 focus-visible:ring-offset-[#F8F5EC] sm:flex-col sm:items-start sm:justify-between sm:p-5"
+                className="group relative flex h-full min-w-0 flex-col items-start justify-between rounded-2xl border-2 border-[#245C43] bg-white p-3 text-[#245C43] shadow-[0_6px_18px_-10px_rgba(36,92,67,0.18)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#E8F0E8]/55 hover:shadow-[0_12px_24px_-10px_rgba(36,92,67,0.24)] active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#245C43] focus-visible:ring-offset-2 focus-visible:ring-offset-[#F8F5EC] sm:p-5"
               >
-                <div className="flex shrink-0 items-center justify-between sm:w-full">
-                  <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#E8F0E8] text-[#245C43] transition-transform duration-200 group-hover:scale-105">
-                    <ShoppingBasket className="h-6 w-6" aria-hidden="true" />
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#E8F0E8] text-[#245C43] transition-transform duration-200 group-hover:scale-105 sm:h-12 sm:w-12">
+                    <ShoppingBasket className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />
                   </span>
                   <span
-                    className="hidden h-8 w-8 items-center justify-center rounded-full bg-[#E8F0E8] text-[#245C43] transition-transform duration-200 group-hover:translate-x-0.5 sm:inline-flex"
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#E8F0E8] text-[#245C43] transition-transform duration-200 group-hover:translate-x-0.5 sm:h-8 sm:w-8"
                     aria-hidden="true"
                   >
-                    <ArrowRight className="h-4 w-4" />
+                    <ArrowRight className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   </span>
                 </div>
 
-                <div className="min-w-0 flex-1 sm:mt-4 sm:w-full">
-                  <p className="font-display text-[15px] font-bold leading-snug text-[#245C43] sm:text-base">
-                    Jastip Custom Tempat
+                <div className="mt-3 min-w-0 w-full sm:mt-4">
+                  <p className="font-display text-[13.5px] font-bold leading-snug text-[#245C43] break-words sm:text-base">
+                    Titip Beli
                   </p>
-                  <p className="mt-1 text-xs leading-relaxed text-[#788278]">
-                    Pilih lokasi belanja sendiri
+                  <p className="mt-1 text-[11px] leading-snug text-[#788278] break-words sm:text-xs sm:leading-relaxed">
+                    Pilih tempat belanja
                   </p>
                 </div>
-
-                <span
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#E8F0E8] text-[#245C43] transition-transform duration-200 group-hover:translate-x-0.5 sm:hidden"
-                  aria-hidden="true"
-                >
-                  <ArrowRight className="h-4 w-4" />
-                </span>
               </Link>
             </nav>
           </div>
